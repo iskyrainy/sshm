@@ -10,14 +10,14 @@ use ratatui::{
     widgets::{Block, Paragraph, Widget},
     DefaultTerminal, Frame,
 };
-use sshm::conn;
+use sshm::config;
 
 fn main() -> io::Result<()> {
     // let mut terminal = ratatui::init();
     // let result = App::default().run(&mut terminal);
     // ratatui::restore();
     // result
-    let mut data = match conn::load_config() {
+    let mut data = match config::load_config() {
         Ok(data) => {
             dbg!(data)
         },
@@ -27,7 +27,7 @@ fn main() -> io::Result<()> {
         }
     };
     data.records.get_mut(0).unwrap().port = 122;
-    match conn::dump_config(data.records) {
+    match config::dump_config(None, data.records) {
         Ok(_) => {},
         Err(e) => eprintln!("error: {}", e)
     }

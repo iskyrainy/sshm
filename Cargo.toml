@@ -7,5 +7,6 @@ edition = "2024"
 anyhow = "1.0.100"
 crossterm = "0.29.0"
 ratatui = "0.29.0"
+russh = { version = "0.54.6", features = ["async-trait"] }
 serde = { version = "1.0.228", features = ["derive"] }
 toml = "0.9.8"
