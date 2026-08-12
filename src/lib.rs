@@ -2,5 +2,3 @@
 #![deny(clippy::expect_used)]
 #![deny(clippy::indexing_slicing)]
 #![deny(clippy::panic)]
-
-pub mod config;
