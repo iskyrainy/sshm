@@ -1,12 +1,17 @@
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [package]
 name = "sshm"
 version = "0.1.0"
 edition = "2024"
+publish = false
+authors = ["wangnan <wangn20@chinatelecom.cn>"]
 
 [dependencies]
-anyhow = "1.0.100"
+color-eyre = "0.6.5"
 crossterm = "0.29.0"
-ratatui = "0.29.0"
-russh = { version = "0.54.6", features = ["async-trait"] }
-serde = { version = "1.0.228", features = ["derive"] }
-toml = "0.9.8"
+ratatui = "0.30.2"
+russh = { version = "0.62.6", features = ["async-trait"] }
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.1.4"
