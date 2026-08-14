@@ -1,17 +1,20 @@
 [[ssh]]
-name = ""
-host = ""
-user = ""
-pwd = ""
+conn_type = "Ssh"
+name = "local-ssh"
+host = "127.0.0.1"
+user = "abc"
+pwd = "abc"
 
 [[ftp]]
-name = ""
-host = ""
-user = ""
-pwd = ""
+conn_type = "Ftp"
+name = "local-ftp"
+host = "127.0.0.1"
+user = "abc"
+pwd = "abc"
 
 [[sftp]]
-name = ""
-host = ""
-user = ""
-pwd = ""
+conn_type = "Sftp"
+name = "local-sftp"
+host = "127.0.0.1"
+user = "abc"
+pwd = "abc"
