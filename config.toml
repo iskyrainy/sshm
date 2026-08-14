@@ -1,0 +1,17 @@
+[[ssh]]
+name = ""
+host = ""
+user = ""
+pwd = ""
+
+[[ftp]]
+name = ""
+host = ""
+user = ""
+pwd = ""
+
+[[sftp]]
+name = ""
+host = ""
+user = ""
+pwd = ""
