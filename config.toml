@@ -4,6 +4,7 @@ name = "local-ssh"
 host = "aliyun"
 port = 22
 user = "ssh"
+pwd = ""
 
 [[ftp]]
 conn_type = "Ftp"
@@ -11,6 +12,7 @@ name = "local-ftp"
 host = "127.0.0.1"
 port = 21
 user = "ftp"
+pwd = ""
 
 [[sftp]]
 conn_type = "Sftp"
@@ -18,3 +20,4 @@ name = "local-sftp"
 host = "127.0.0.1"
 port = 22
 user = "sftp"
+pwd = ""

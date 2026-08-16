@@ -39,11 +39,21 @@ fn main() -> Result<()> {
 }
 
 fn establish_ssh_connection(conn: &Connection) -> Result<()> {
-    let mut cmd = Command::new("ssh");
-    cmd.arg(format!("{}@{}", conn.user, conn.host))
-        .arg("-p")
-        .arg(conn.port.to_string());
+    let mut cmd;
+    if cfg!(windows) {
+        cmd = Command::new("win-sshpass");
+    } else {
+        cmd = Command::new("sshpass");
+    }
 
+    cmd.arg("-p")
+        .arg(&conn.pwd)
+        .arg("ssh")
+        .arg(format!("{}@{}", conn.user, conn.host))
+        .arg("-p")
+        .arg(conn.port.to_string())
+        .arg("-o")
+        .arg("StrictHostKeyChecking=no");
     let _ = cmd.exec();
     Ok(())
 }

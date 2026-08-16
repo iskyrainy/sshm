@@ -62,6 +62,7 @@ pub struct Connection {
     pub host: String,
     pub port: u32,
     pub user: String,
+    pub pwd: String,
 }
 
 impl Display for Connection {
