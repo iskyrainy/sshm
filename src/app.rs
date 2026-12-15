@@ -22,7 +22,7 @@ use crate::{
         validate_connection,
     },
     input::InputField,
-    remote::{RemoteKind, join_remote, parent_remote},
+    remote::{RemoteKind, join_remote},
     transfer::{TransferDirection, TransferManager, TransferOptions, TransferRequest},
 };
 
@@ -259,6 +259,20 @@ impl TransferPanelState {
         }
         let current = self.selected() as isize;
         let next = (current + delta).clamp(0, count as isize - 1) as usize;
+        self.table_state.select(Some(next));
+    }
+
+    /// Move the selection by `delta`, wrapping at either end.
+    pub fn move_wrap(&mut self, delta: isize, count: usize) {
+        if count == 0 {
+            self.table_state.select(None);
+            return;
+        }
+        let next = match self.table_state.selected() {
+            Some(current) => (current as isize + delta).rem_euclid(count as isize) as usize,
+            None if delta < 0 => count - 1,
+            None => 0,
+        };
         self.table_state.select(Some(next));
     }
 
@@ -763,8 +777,11 @@ impl App {
             self.list_states[self.tab.index()].select(None);
             return;
         }
-        let current = self.list_states[self.tab.index()].selected().unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, length as isize - 1) as usize;
+        let next = match self.list_states[self.tab.index()].selected() {
+            Some(current) => (current as isize + delta).rem_euclid(length as isize) as usize,
+            None if delta < 0 => length - 1,
+            None => 0,
+        };
         self.list_states[self.tab.index()].select(Some(next));
     }
 
@@ -943,6 +960,7 @@ impl App {
                 'j' => self.move_browser(BrowserMove::Down),
                 '?' => self.dialog = Some(Dialog::Help(HelpContext::Browser)),
                 'r' => self.manual_refresh(),
+                'h' => self.toggle_hidden_files(),
                 'u' => self.prepare_transfers(TransferDirection::Upload),
                 'd' => self.prepare_transfers(TransferDirection::Download),
                 't' => self.toggle_transfer_panel(),
@@ -1006,6 +1024,24 @@ impl App {
         }
     }
 
+    fn toggle_hidden_files(&mut self) {
+        let outcome = self.browser.as_mut().map(|browser| {
+            let result = browser.toggle_show_hidden();
+            (browser.show_hidden, result)
+        });
+        match outcome {
+            Some((show_hidden, Ok(()))) => {
+                self.notice = Some(Notice::info(if show_hidden {
+                    "已开启隐藏文件显示"
+                } else {
+                    "已关闭隐藏文件显示"
+                }));
+            }
+            Some((_, Err(message))) => self.show_message("切换隐藏文件失败", message),
+            None => {}
+        }
+    }
+
     fn enter_browser_selected(&mut self) {
         let (active, local_target, remote_target) = {
             let Some(browser) = self.browser.as_ref() else {
@@ -1035,98 +1071,68 @@ impl App {
         match active {
             ActivePane::Local => {
                 if let Some(target) = local_target {
-                    match read_local_entries(&target) {
-                        Ok(entries) => {
-                            if let Some(browser) = self.browser.as_mut() {
-                                browser.local.cwd = target;
-                                browser.local.replace_entries(entries, PaneUpdate::Navigate);
-                            }
-                        }
-                        Err(message) => self.show_message(
+                    let label = target.display().to_string();
+                    let result = match self.browser.as_mut() {
+                        Some(browser) => browser.local_enter(target),
+                        None => return,
+                    };
+                    if let Err(message) = result {
+                        self.show_message(
                             "无法进入本地目录",
-                            format!("进入 {} 失败：\n{}", target.display(), message),
-                        ),
+                            format!("进入 {label} 失败：\n{message}"),
+                        );
                     }
                 }
             }
             ActivePane::Remote => {
-                if let Some(target) = remote_target
-                    && let Err(message) =
-                        self.browser_request_remote(RemoteRequestKind::Navigate, target.clone())
-                {
-                    self.show_message(
-                        "无法打开远程目录",
-                        format!("请求进入 {target} 失败：\n{message}"),
-                    );
+                if let Some(target) = remote_target {
+                    let label = target.clone();
+                    let result = match self.browser.as_mut() {
+                        Some(browser) => browser.request_remote_enter(target),
+                        None => return,
+                    };
+                    if let Err(message) = result {
+                        self.show_message(
+                            "无法打开远程目录",
+                            format!("请求进入 {label} 失败：\n{message}"),
+                        );
+                    }
                 }
             }
         }
     }
 
     fn browser_parent(&mut self) {
-        let (active, local_parent, remote_parent, loading) = {
-            let Some(browser) = self.browser.as_ref() else {
-                return;
-            };
-            let local_parent = browser
-                .local
-                .cwd
-                .parent()
-                .filter(|parent| *parent != browser.local.cwd.as_path())
-                .map(PathBuf::from);
-            let remote_parent = if browser.remote.cwd.is_empty() {
-                None
-            } else {
-                let parent = parent_remote(&browser.remote.cwd);
-                (parent != browser.remote.cwd && !parent.is_empty()).then_some(parent)
-            };
-            (
-                browser.active,
-                local_parent,
-                remote_parent,
-                browser.remote_loading,
-            )
+        let Some((active, loading)) = self
+            .browser
+            .as_ref()
+            .map(|browser| (browser.active, browser.remote_loading))
+        else {
+            return;
         };
-
         match active {
             ActivePane::Local => {
-                if let Some(parent) = local_parent {
-                    match read_local_entries(&parent) {
-                        Ok(entries) => {
-                            if let Some(browser) = self.browser.as_mut() {
-                                browser.local.cwd = parent;
-                                browser.local.replace_entries(entries, PaneUpdate::Navigate);
-                            }
-                        }
-                        Err(message) => self.show_message(
-                            "无法返回本地目录",
-                            format!("进入 {} 失败：\n{}", parent.display(), message),
-                        ),
-                    }
+                let result = match self.browser.as_mut() {
+                    Some(browser) => browser.local_parent(),
+                    None => return,
+                };
+                if let Err(message) = result {
+                    self.show_message("无法返回本地目录", format!("返回上级失败：\n{message}"));
                 }
             }
             ActivePane::Remote => {
                 if loading {
                     return;
                 }
-                if let Some(parent) = remote_parent
-                    && let Err(message) =
-                        self.browser_request_remote(RemoteRequestKind::Navigate, parent.clone())
-                {
-                    self.show_message(
-                        "无法返回远程目录",
-                        format!("请求进入 {parent} 失败：\n{message}"),
-                    );
+                let result = match self.browser.as_mut() {
+                    Some(browser) => browser.request_remote_parent(),
+                    None => return,
+                };
+                if let Err(message) = result {
+                    self.show_message("无法返回远程目录", format!("请求返回上级失败：\n{message}"));
                 }
             }
         }
-    }
-
-    fn browser_request_remote(&mut self, kind: RemoteRequestKind, path: String) -> UiResult<()> {
-        let Some(browser) = self.browser.as_mut() else {
-            return Err("浏览会话已关闭".to_owned());
-        };
-        browser.request_remote(kind, path)
     }
 
     fn manual_refresh(&mut self) {
@@ -1341,10 +1347,10 @@ impl App {
 
         match key.code {
             KeyCode::Esc => self.transfer_panel = None,
-            KeyCode::Up => self.move_transfer_panel(-1, job_count),
-            KeyCode::Down => self.move_transfer_panel(1, job_count),
-            KeyCode::PageUp => self.move_transfer_panel(-10, job_count),
-            KeyCode::PageDown => self.move_transfer_panel(10, job_count),
+            KeyCode::Up => self.move_transfer_panel(-1, job_count, true),
+            KeyCode::Down => self.move_transfer_panel(1, job_count, true),
+            KeyCode::PageUp => self.move_transfer_panel(-10, job_count, false),
+            KeyCode::PageDown => self.move_transfer_panel(10, job_count, false),
             KeyCode::Home => {
                 if let Some(panel) = self.transfer_panel.as_mut() {
                     panel.select_first(job_count);
@@ -1359,8 +1365,8 @@ impl App {
                 'q' => self.request_quit(),
                 't' => self.transfer_panel = None,
                 '?' => self.dialog = Some(Dialog::Help(HelpContext::Browser)),
-                'k' => self.move_transfer_panel(-1, job_count),
-                'j' => self.move_transfer_panel(1, job_count),
+                'k' => self.move_transfer_panel(-1, job_count, true),
+                'j' => self.move_transfer_panel(1, job_count, true),
                 'x' => self.cancel_selected_transfer(),
                 _ => {}
             },
@@ -1368,9 +1374,13 @@ impl App {
         }
     }
 
-    fn move_transfer_panel(&mut self, delta: isize, job_count: usize) {
+    fn move_transfer_panel(&mut self, delta: isize, job_count: usize, wrap: bool) {
         if let Some(panel) = self.transfer_panel.as_mut() {
-            panel.move_by(delta, job_count);
+            if wrap {
+                panel.move_wrap(delta, job_count);
+            } else {
+                panel.move_by(delta, job_count);
+            }
         }
     }
 
@@ -1408,8 +1418,8 @@ enum BrowserMove {
 
 fn apply_move<P>(pane: &mut Pane<P>, movement: BrowserMove) {
     match movement {
-        BrowserMove::Up => pane.move_by(-1),
-        BrowserMove::Down => pane.move_by(1),
+        BrowserMove::Up => pane.move_wrap(-1),
+        BrowserMove::Down => pane.move_wrap(1),
         BrowserMove::PageUp => pane.move_by(-10),
         BrowserMove::PageDown => pane.move_by(10),
         BrowserMove::Home => pane.select_first(),
@@ -1803,5 +1813,119 @@ mod tests {
         assert!(confirm.message.contains("并行 2"));
         assert!(confirm.message.contains("续传开"));
         assert!(confirm.message.contains("校验关"));
+    }
+
+    #[test]
+    fn h_toggles_hidden_files_in_browser() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(".hidden"), b"x").unwrap();
+        std::fs::write(dir.path().join("visible.txt"), b"y").unwrap();
+        let local_entries = read_local_entries(dir.path()).unwrap();
+        let (mut app, _app_dir) = test_app(Config::default());
+        let browser = BrowserState::new(
+            sample_connection(ConnType::Sftp, "sftp", "sftp.example.com"),
+            dir.path().to_path_buf(),
+            local_entries,
+            BrowserSession::for_test(),
+        );
+        assert!(!browser.show_hidden);
+        assert!(!browser.local.entries.iter().any(|e| e.name == ".hidden"));
+        app.browser = Some(browser);
+        app.screen = Screen::Browser;
+
+        press(&mut app, KeyCode::Char('h'));
+        let browser = app.browser.as_ref().expect("browser");
+        assert!(browser.show_hidden);
+        assert!(browser.local.entries.iter().any(|e| e.name == ".hidden"));
+        assert_eq!(
+            app.notice.as_ref().map(|notice| notice.text.as_str()),
+            Some("已开启隐藏文件显示")
+        );
+
+        press(&mut app, KeyCode::Char('h'));
+        let browser = app.browser.as_ref().expect("browser");
+        assert!(!browser.show_hidden);
+        assert!(!browser.local.entries.iter().any(|e| e.name == ".hidden"));
+        assert_eq!(
+            app.notice.as_ref().map(|notice| notice.text.as_str()),
+            Some("已关闭隐藏文件显示")
+        );
+    }
+
+    #[test]
+    fn connection_selection_wraps_at_the_ends() {
+        let config = Config {
+            ssh: vec![
+                sample_connection(ConnType::Ssh, "a", "a.example.com"),
+                sample_connection(ConnType::Ssh, "b", "b.example.com"),
+            ],
+            ..Config::default()
+        };
+        let (mut app, _dir) = test_app(config);
+        assert_eq!(app.list_states[0].selected(), Some(0));
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.list_states[0].selected(), Some(1));
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.list_states[0].selected(), Some(0));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.list_states[0].selected(), Some(1));
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.list_states[0].selected(), Some(0));
+    }
+
+    #[test]
+    fn browser_selection_wraps_at_the_ends() {
+        let (mut app, _dir) = test_app(Config::default());
+        let entries = vec![
+            PaneEntry::new("a.txt", RemoteKind::File, 1),
+            PaneEntry::new("b.txt", RemoteKind::File, 2),
+            PaneEntry::new("c.txt", RemoteKind::File, 3),
+        ];
+        let browser = BrowserState::new(
+            sample_connection(ConnType::Sftp, "sftp", "sftp.example.com"),
+            PathBuf::from("/tmp"),
+            entries,
+            BrowserSession::for_test(),
+        );
+        app.browser = Some(browser);
+        app.screen = Screen::Browser;
+        let browser = app.browser.as_ref().expect("browser");
+        assert_eq!(browser.local.selected, Some(0));
+        press(&mut app, KeyCode::Up);
+        assert_eq!(
+            app.browser.as_ref().unwrap().local.selected_name(),
+            Some("c.txt")
+        );
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            app.browser.as_ref().unwrap().local.selected_name(),
+            Some("a.txt")
+        );
+        press(&mut app, KeyCode::Down);
+        assert_eq!(
+            app.browser.as_ref().unwrap().local.selected_name(),
+            Some("b.txt")
+        );
+        press(&mut app, KeyCode::Up);
+        assert_eq!(
+            app.browser.as_ref().unwrap().local.selected_name(),
+            Some("a.txt")
+        );
+    }
+
+    #[test]
+    fn transfer_panel_selection_wraps_at_the_ends() {
+        let mut panel = TransferPanelState::new();
+        panel.ensure(3);
+        assert_eq!(panel.selected(), 0);
+        panel.move_wrap(-1, 3);
+        assert_eq!(panel.selected(), 2);
+        panel.move_wrap(1, 3);
+        assert_eq!(panel.selected(), 0);
+        panel.move_wrap(1, 3);
+        assert_eq!(panel.selected(), 1);
+        let mut empty = TransferPanelState::new();
+        empty.move_wrap(1, 0);
+        assert_eq!(empty.selected(), 0);
     }
 }

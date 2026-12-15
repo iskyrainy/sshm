@@ -336,7 +336,7 @@ fn render_browser(app: &mut App, frame: &mut Frame) {
 fn render_browser_hints(frame: &mut Frame, area: Rect) {
     let lines = vec![
         Line::from("Tab 切换面板  Enter/→ 进入  Backspace/← 上级  Space 标记  r 刷新"),
-        Line::from("u 上传  d 下载  t 传输面板  ? 帮助  Esc 返回  q 退出"),
+        Line::from("u 上传  d 下载  h 隐藏  t 传输面板  ? 帮助  Esc 返回  q 退出"),
     ];
     frame.render_widget(Paragraph::new(Text::from(lines)).style(dim_style()), area);
 }
@@ -820,7 +820,7 @@ fn help_lines(context: HelpContext) -> &'static [&'static str] {
         HelpContext::Connections => &[
             "连接管理",
             "",
-            "↑/↓ 或 k/j 移动；←/→、Tab、Shift+Tab 切换标签",
+            "↑/↓ 或 k/j 循环移动；←/→、Tab、Shift+Tab 切换标签",
             "Enter 连接（SSH 确认后退出 TUI）",
             "a / e / d 新增 / 编辑 / 删除（删除需确认）",
             "? 帮助；q / Esc / Ctrl+C 退出（需确认）",
@@ -836,17 +836,17 @@ fn help_lines(context: HelpContext) -> &'static [&'static str] {
         HelpContext::Browser => &[
             "双栏浏览",
             "",
-            "Tab 切换本地 / 远程；↑/↓ 或 k/j 移动",
+            "Tab 切换本地 / 远程；↑/↓ 或 k/j 循环移动",
             "PgUp/PgDn/Home/End 快速移动",
             "Enter/→ 进入目录；Backspace/← 返回上级",
-            "Space 标记/取消；r 刷新双栏",
+            "Space 标记/取消；r 刷新；h 隐藏文件",
             "u 上传本地选中项；d 下载远程选中项",
             "t 传输面板；? 帮助",
             "Esc 返回连接管理（活动任务需确认）",
             "q/Ctrl+C 退出（需确认）",
             "",
             "传输面板",
-            "↑/↓/PgUp/PgDn/Home/End 选择；x 取消",
+            "↑/↓ 循环；PgUp/PgDn/Home/End 选择；x 取消",
             "Esc/t 关闭（任务继续）；? 帮助",
             "每次上传/下载前会确认；同名文件覆盖、已有目录合并。",
         ],
@@ -1108,6 +1108,7 @@ mod tests {
         let screen = compact(&draw(&mut app));
         assert!(screen.contains("帮助"));
         assert!(screen.contains("切换标签"));
+        assert!(screen.contains("循环移动"));
         assert!(screen.contains("消息框：Enter/Esc关闭"));
 
         // Confirm dialog
@@ -1201,6 +1202,8 @@ mod tests {
         let screen = compact(&draw(&mut app));
         assert!(screen.contains("帮助"));
         assert!(screen.contains("上传本地选中项"));
+        assert!(screen.contains("h隐藏文件"));
+        assert!(screen.contains("循环移动"));
         assert!(screen.contains("关闭（任务继续）"));
         assert!(screen.contains("每次上传/下载前会确认；同名文件覆盖、已有目录合并。"));
 

@@ -21,7 +21,7 @@ use ratatui::widgets::TableState;
 
 use crate::{
     config::Connection,
-    remote::{RemoteClient, RemoteEntry, RemoteKind, RemoteListing, sort_entries},
+    remote::{RemoteClient, RemoteEntry, RemoteKind, RemoteListing, parent_remote, sort_entries},
 };
 
 pub use crate::remote::{RemoteEntry as PaneEntry, RemoteKind as EntryKind};
@@ -259,6 +259,21 @@ impl<P> Pane<P> {
         self.set_selected(Some(next));
     }
 
+    /// Move the highlight by `delta`, wrapping at either end.
+    pub fn move_wrap(&mut self, delta: isize) {
+        if self.entries.is_empty() {
+            self.set_selected(None);
+            return;
+        }
+        let length = self.entries.len() as isize;
+        let next = match self.selected {
+            Some(current) => (current as isize + delta).rem_euclid(length),
+            None if delta < 0 => length - 1,
+            None => 0,
+        };
+        self.set_selected(Some(next as usize));
+    }
+
     /// Move to the first entry.
     pub fn select_first(&mut self) {
         if !self.entries.is_empty() {
@@ -271,6 +286,22 @@ impl<P> Pane<P> {
         if !self.entries.is_empty() {
             self.set_selected(Some(self.entries.len() - 1));
         }
+    }
+
+    /// Restore a remembered selection by name, falling back to a clamped index.
+    ///
+    /// Used when navigating back to a parent directory through the pane's
+    /// navigation stack. Missing names/indices fall back to the first entry.
+    pub fn restore_selection(&mut self, name: Option<&str>, index: Option<usize>) {
+        if self.entries.is_empty() {
+            self.set_selected(None);
+            return;
+        }
+        let selected = name
+            .and_then(|name| self.entries.iter().position(|entry| entry.name == name))
+            .or_else(|| index.map(|index| index.min(self.entries.len() - 1)))
+            .unwrap_or(0);
+        self.set_selected(Some(selected));
     }
 
     /// Replace the entry list and update selection/marks according to `update`.
@@ -346,6 +377,24 @@ impl<P> Pane<P> {
     }
 }
 
+/// A remembered directory position (used by the navigation stack).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PanePosition<P> {
+    cwd: P,
+    selected_name: Option<String>,
+    selected_index: Option<usize>,
+}
+
+impl<P: Clone> PanePosition<P> {
+    fn capture(pane: &Pane<P>) -> Self {
+        Self {
+            cwd: pane.cwd.clone(),
+            selected_name: pane.selected_name().map(str::to_owned),
+            selected_index: pane.selected,
+        }
+    }
+}
+
 /// Which pane currently receives navigation keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActivePane {
@@ -386,6 +435,17 @@ pub struct PendingRemote {
     pub request: u64,
     pub kind: RemoteRequestKind,
     pub path: String,
+    history: RemoteHistoryAction,
+}
+
+/// Navigation-stack operation attached to an in-flight remote listing request.
+#[derive(Debug, Clone)]
+enum RemoteHistoryAction {
+    None,
+    /// The request enters a child; save the parent position on success.
+    Push(PanePosition<String>),
+    /// The request returns to the parent; restore the saved position on success.
+    Restore(PanePosition<String>),
 }
 
 /// All state for one connected SFTP/FTP browsing session.
@@ -402,6 +462,10 @@ pub struct BrowserState {
     /// A transfer reached a terminal state; refresh when possible.
     pub refresh_local: bool,
     pub refresh_remote: bool,
+    /// Whether entries whose names start with `.` are shown in both panes.
+    pub show_hidden: bool,
+    local_history: Vec<PanePosition<PathBuf>>,
+    remote_history: Vec<PanePosition<String>>,
     next_request: u64,
 }
 
@@ -413,6 +477,8 @@ impl BrowserState {
         local_entries: Vec<PaneEntry>,
         session: BrowserSession,
     ) -> Self {
+        let mut local_entries = local_entries;
+        filter_hidden_entries(&mut local_entries, false);
         Self {
             connection,
             local: Pane::new(local_cwd, local_entries),
@@ -423,6 +489,9 @@ impl BrowserState {
             pending: None,
             refresh_local: false,
             refresh_remote: false,
+            show_hidden: false,
+            local_history: Vec::new(),
+            remote_history: Vec::new(),
             next_request: 0,
         }
     }
@@ -430,6 +499,15 @@ impl BrowserState {
     /// Send a remote listing request. Fails while another request is in flight
     /// or when the worker channel is closed.
     pub fn request_remote(&mut self, kind: RemoteRequestKind, path: String) -> UiResult<()> {
+        self.request_remote_with_history(kind, path, RemoteHistoryAction::None)
+    }
+
+    fn request_remote_with_history(
+        &mut self,
+        kind: RemoteRequestKind,
+        path: String,
+        history: RemoteHistoryAction,
+    ) -> UiResult<()> {
         if self.remote_loading {
             return Err("远程目录正在加载，请稍候".to_owned());
         }
@@ -439,6 +517,7 @@ impl BrowserState {
             request,
             kind,
             path: path.clone(),
+            history,
         });
         self.remote_loading = true;
         if !self.session.request_list(request, path) {
@@ -447,6 +526,41 @@ impl BrowserState {
             return Err("浏览线程已退出，请返回后重新连接".to_owned());
         }
         Ok(())
+    }
+
+    /// Request entry into a remote child, remembering the parent position.
+    pub fn request_remote_enter(&mut self, path: String) -> UiResult<()> {
+        let parent = PanePosition::capture(&self.remote);
+        self.request_remote_with_history(
+            RemoteRequestKind::Navigate,
+            path,
+            RemoteHistoryAction::Push(parent),
+        )
+    }
+
+    /// Request the remote parent directory and restore the remembered selection.
+    ///
+    /// Returns `Ok(false)` at the root (nothing to do).
+    pub fn request_remote_parent(&mut self) -> UiResult<bool> {
+        if self.remote_loading {
+            return Err("远程目录正在加载，请稍候".to_owned());
+        }
+        if self.remote.cwd.is_empty() {
+            return Ok(false);
+        }
+        let parent = parent_remote(&self.remote.cwd);
+        if parent == self.remote.cwd || parent.is_empty() {
+            return Ok(false);
+        }
+        let history = self
+            .remote_history
+            .last()
+            .filter(|position| position.cwd == parent)
+            .cloned()
+            .map(RemoteHistoryAction::Restore)
+            .unwrap_or(RemoteHistoryAction::None);
+        self.request_remote_with_history(RemoteRequestKind::Navigate, parent, history)?;
+        Ok(true)
     }
 
     /// Request a refresh of the current remote directory.
@@ -460,27 +574,122 @@ impl BrowserState {
 
     /// Re-read the local current directory.
     pub fn reload_local(&mut self, update: PaneUpdate) -> UiResult<()> {
-        let entries = read_local_entries(&self.local.cwd)?;
+        let entries = read_local_entries_filtered(&self.local.cwd, self.show_hidden)?;
         self.local.replace_entries(entries, update);
+        Ok(())
+    }
+
+    /// Enter a local child directory, remembering the current selection.
+    pub fn local_enter(&mut self, target: PathBuf) -> UiResult<()> {
+        let entries = read_local_entries_filtered(&target, self.show_hidden)?;
+        let position = PanePosition::capture(&self.local);
+        self.local_history.push(position);
+        self.local.cwd = target;
+        self.local.replace_entries(entries, PaneUpdate::Navigate);
+        Ok(())
+    }
+
+    /// Return to the local parent directory if there is one.
+    ///
+    /// Returns `Ok(false)` at a root; restoring a saved selection is best-effort
+    /// (a vanished child falls back to its old index or the first entry).
+    pub fn local_parent(&mut self) -> UiResult<bool> {
+        let Some(parent) = self
+            .local
+            .cwd
+            .parent()
+            .filter(|parent| *parent != self.local.cwd.as_path())
+            .map(PathBuf::from)
+        else {
+            return Ok(false);
+        };
+        let entries = read_local_entries_filtered(&parent, self.show_hidden)?;
+        let position = self
+            .local_history
+            .last()
+            .filter(|position| position.cwd == parent)
+            .cloned();
+        self.local.cwd = parent;
+        self.local.replace_entries(entries, PaneUpdate::Navigate);
+        if let Some(position) = position {
+            if self
+                .local_history
+                .last()
+                .is_some_and(|last| last.cwd == position.cwd)
+            {
+                self.local_history.pop();
+            }
+            self.local
+                .restore_selection(position.selected_name.as_deref(), position.selected_index);
+        }
+        Ok(true)
+    }
+
+    /// Toggle whether hidden entries (dotfiles) are shown in both panes.
+    pub fn toggle_show_hidden(&mut self) -> UiResult<()> {
+        self.show_hidden = !self.show_hidden;
+        if !self.show_hidden {
+            let local = self
+                .local
+                .entries
+                .iter()
+                .filter(|entry| !is_hidden_name(&entry.name))
+                .cloned()
+                .collect();
+            self.local.replace_entries(local, PaneUpdate::Refresh);
+            let remote = self
+                .remote
+                .entries
+                .iter()
+                .filter(|entry| !is_hidden_name(&entry.name))
+                .cloned()
+                .collect();
+            self.remote.replace_entries(remote, PaneUpdate::Refresh);
+        }
+        self.reload_local(PaneUpdate::Refresh)?;
+        if !self.remote_loading && !self.remote.cwd.is_empty() {
+            self.request_remote_refresh()?;
+        }
         Ok(())
     }
 
     /// Apply the initial connection listing.
     pub fn apply_ready(&mut self, listing: RemoteListing) {
+        let mut entries = listing.entries;
+        filter_hidden_entries(&mut entries, self.show_hidden);
         self.remote.cwd = listing.path;
-        self.remote
-            .replace_entries(listing.entries, PaneUpdate::Navigate);
+        self.remote.replace_entries(entries, PaneUpdate::Navigate);
         self.remote_loading = false;
         self.pending = None;
     }
 
     /// Apply a successful listing response.
     pub fn apply_listed(&mut self, listing: RemoteListing, kind: RemoteRequestKind) {
+        let history = self
+            .pending
+            .take()
+            .map(|pending| pending.history)
+            .unwrap_or(RemoteHistoryAction::None);
+        let mut entries = listing.entries;
+        filter_hidden_entries(&mut entries, self.show_hidden);
         self.remote.cwd = listing.path;
-        self.remote
-            .replace_entries(listing.entries, kind.pane_update());
+        self.remote.replace_entries(entries, kind.pane_update());
+        match history {
+            RemoteHistoryAction::Push(position) => self.remote_history.push(position),
+            RemoteHistoryAction::Restore(position) => {
+                if self
+                    .remote_history
+                    .last()
+                    .is_some_and(|last| last.cwd == position.cwd)
+                {
+                    self.remote_history.pop();
+                }
+                self.remote
+                    .restore_selection(position.selected_name.as_deref(), position.selected_index);
+            }
+            RemoteHistoryAction::None => {}
+        }
         self.remote_loading = false;
-        self.pending = None;
     }
 
     /// Clear in-flight request state after an error, preserving the old view.
@@ -531,9 +740,28 @@ pub fn read_local_entries(path: &Path) -> UiResult<Vec<PaneEntry>> {
     Ok(entries)
 }
 
+/// Hidden entries are dotfiles on both local Unix-like listings and POSIX
+/// SFTP/FTP listings.
+fn is_hidden_name(name: &str) -> bool {
+    name.starts_with('.')
+}
+
+fn filter_hidden_entries(entries: &mut Vec<PaneEntry>, show_hidden: bool) {
+    if !show_hidden {
+        entries.retain(|entry| !is_hidden_name(&entry.name));
+    }
+}
+
+fn read_local_entries_filtered(path: &Path, show_hidden: bool) -> UiResult<Vec<PaneEntry>> {
+    let mut entries = read_local_entries(path)?;
+    filter_hidden_entries(&mut entries, show_hidden);
+    Ok(entries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ConnType;
     use std::fs::File;
     use std::io::Write;
 
@@ -547,6 +775,24 @@ mod tests {
             entry("a.txt", RemoteKind::File, 1),
             entry("b.txt", RemoteKind::File, 2),
         ]
+    }
+
+    fn test_browser(
+        local_cwd: PathBuf,
+        local_entries: Vec<PaneEntry>,
+        remote_path: &str,
+        remote_entries: Vec<PaneEntry>,
+    ) -> (BrowserState, mpsc::Receiver<SessionCommand>) {
+        let (commands, command_rx) = mpsc::channel();
+        let (_event_tx, event_rx) = mpsc::channel();
+        let session = BrowserSession {
+            commands,
+            events: event_rx,
+        };
+        let connection = Connection::new(ConnType::Sftp, "test", "localhost", 22, "user", "");
+        let mut browser = BrowserState::new(connection, local_cwd, local_entries, session);
+        browser.apply_ready(RemoteListing::new(remote_path, remote_entries));
+        (browser, command_rx)
     }
 
     #[test]
@@ -570,6 +816,161 @@ mod tests {
         assert_eq!(empty.selected, None);
         assert_eq!(empty.transfer_entries(), Vec::new());
         assert!(!empty.toggle_mark_selected());
+    }
+
+    #[test]
+    fn move_wrap_cycles_at_both_ends() {
+        let mut pane = Pane::new(String::from("/"), test_entries());
+        assert_eq!(pane.selected, Some(0));
+        pane.move_wrap(-1);
+        assert_eq!(pane.selected, Some(2));
+        pane.move_wrap(1);
+        assert_eq!(pane.selected, Some(0));
+        pane.move_wrap(1);
+        assert_eq!(pane.selected, Some(1));
+        pane.move_wrap(-1);
+        assert_eq!(pane.selected, Some(0));
+
+        let mut empty: Pane<String> = Pane::new(String::from("/"), Vec::new());
+        empty.move_wrap(-1);
+        assert_eq!(empty.selected, None);
+    }
+
+    #[test]
+    fn restore_selection_prefers_name_then_index() {
+        let mut pane = Pane::new(String::from("/"), test_entries());
+        pane.restore_selection(Some("b.txt"), Some(0));
+        assert_eq!(pane.selected_name(), Some("b.txt"));
+        pane.restore_selection(Some("missing"), Some(1));
+        assert_eq!(pane.selected_name(), Some("a.txt"));
+        pane.restore_selection(None, Some(99));
+        assert_eq!(pane.selected_name(), Some("b.txt"));
+        pane.restore_selection(None, None);
+        assert_eq!(pane.selected_name(), Some("dir"));
+    }
+
+    #[test]
+    fn hidden_entries_are_filtered_by_default_and_toggle() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".hidden"), b"x").unwrap();
+        fs::write(dir.path().join("visible.txt"), b"y").unwrap();
+        let local_entries = read_local_entries(dir.path()).unwrap();
+        let remote_entries = vec![
+            entry(".hidden-dir", RemoteKind::Directory, 0),
+            entry("visible-dir", RemoteKind::Directory, 0),
+            entry(".hidden.txt", RemoteKind::File, 2),
+            entry("visible.txt", RemoteKind::File, 3),
+        ];
+        let (mut browser, _commands) = test_browser(
+            dir.path().to_path_buf(),
+            local_entries,
+            "/",
+            remote_entries.clone(),
+        );
+        assert!(!browser.show_hidden);
+        assert!(!browser.local.entries.iter().any(|e| e.name == ".hidden"));
+        assert!(
+            !browser
+                .remote
+                .entries
+                .iter()
+                .any(|e| e.name.starts_with('.'))
+        );
+
+        browser.toggle_show_hidden().unwrap();
+        assert!(browser.show_hidden);
+        assert!(browser.local.entries.iter().any(|e| e.name == ".hidden"));
+        browser.apply_listed(
+            RemoteListing::new("/", remote_entries.clone()),
+            RemoteRequestKind::Refresh,
+        );
+        assert!(
+            browser
+                .remote
+                .entries
+                .iter()
+                .any(|e| e.name == ".hidden-dir")
+        );
+
+        browser.toggle_show_hidden().unwrap();
+        assert!(!browser.show_hidden);
+        assert!(!browser.local.entries.iter().any(|e| e.name == ".hidden"));
+        assert!(
+            !browser
+                .remote
+                .entries
+                .iter()
+                .any(|e| e.name.starts_with('.'))
+        );
+        browser.apply_listed(
+            RemoteListing::new("/", remote_entries),
+            RemoteRequestKind::Refresh,
+        );
+        assert!(
+            !browser
+                .remote
+                .entries
+                .iter()
+                .any(|e| e.name.starts_with('.'))
+        );
+    }
+
+    #[test]
+    fn local_navigation_stack_restores_parent_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("a")).unwrap();
+        fs::create_dir(dir.path().join("z")).unwrap();
+        let entries = read_local_entries(dir.path()).unwrap();
+        let (mut browser, _commands) =
+            test_browser(dir.path().to_path_buf(), entries, "/", Vec::new());
+        browser.local.select_index(1);
+        assert_eq!(browser.local.selected_name(), Some("z"));
+
+        browser.local_enter(dir.path().join("z")).unwrap();
+        assert!(browser.local.entries.is_empty());
+        assert_eq!(browser.local_history.len(), 1);
+        browser.local_parent().unwrap();
+        assert_eq!(browser.local.cwd, dir.path());
+        assert_eq!(browser.local.selected_name(), Some("z"));
+        assert!(browser.local_history.is_empty());
+    }
+
+    #[test]
+    fn remote_navigation_stack_restores_parent_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_entries = vec![
+            entry("a", RemoteKind::Directory, 0),
+            entry("b", RemoteKind::Directory, 0),
+            entry("file.txt", RemoteKind::File, 1),
+        ];
+        let (mut browser, _commands) = test_browser(
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "/",
+            root_entries.clone(),
+        );
+        browser.remote.select_index(1);
+        assert_eq!(browser.remote.selected_name(), Some("b"));
+
+        browser.request_remote_enter("/b".to_owned()).unwrap();
+        assert!(browser.remote_loading);
+        browser.apply_listed(
+            RemoteListing::new("/b", vec![entry("child", RemoteKind::File, 1)]),
+            RemoteRequestKind::Navigate,
+        );
+        assert_eq!(browser.remote.cwd, "/b");
+        assert_eq!(browser.remote_history.len(), 1);
+        assert_eq!(browser.remote_history[0].cwd, "/");
+
+        assert!(browser.request_remote_parent().unwrap());
+        assert!(browser.remote_loading);
+        browser.apply_listed(
+            RemoteListing::new("/", root_entries),
+            RemoteRequestKind::Navigate,
+        );
+        assert_eq!(browser.remote.cwd, "/");
+        assert_eq!(browser.remote.selected_name(), Some("b"));
+        assert!(browser.remote_history.is_empty());
     }
 
     #[test]
