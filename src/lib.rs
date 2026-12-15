@@ -1,14 +1,34 @@
-/// Application.
-pub mod app;
+//! `sshm` — a terminal manager for SSH, SFTP and FTP connections.
+//!
+//! The crate is split into a library (testable state/logic modules) and a
+//! binary (terminal lifecycle, SSH hand-off and process exit code).
 
-/// Terminal events handler.
+/// Terminal event polling.
 pub mod event;
 
-/// Widget renderer.
+/// Command-line parsing.
+pub mod cli;
+
+/// Connections, validation and persistent configuration.
+pub mod config;
+
+/// Single-line form input.
+pub mod input;
+
+/// Protocol backends (SFTP and FTP).
+pub mod remote;
+
+/// Transfer planning, execution and background queue.
+pub mod transfer;
+
+/// Application state, key dispatch and workflows.
+pub mod app;
+
+/// Dual-pane browser state and its worker.
+pub mod browser;
+
+/// Widget rendering.
 pub mod ui;
 
-/// Terminal user interface.
+/// Terminal wrapper.
 pub mod tui;
-
-/// Application updater.
-pub mod update;

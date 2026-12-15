@@ -1,0 +1,6 @@
+# 固定工具链：所有开发者与 CI 使用同一 stable 系列，避免版本漂移。
+# 需要固定补丁版本时可把 channel 改为具体版本（例如 "1.96.0"）。
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -1,83 +1,71 @@
-use std::{
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant},
-};
+//! Terminal event polling with a tick for draining background events.
+//!
+//! There is deliberately no background terminal-reader thread: before the SSH
+//! hand-off starts a child process that inherits stdin, no other thread may be
+//! polling or consuming terminal input. `next()` blocks up to the tick interval
+//! and returns [`Event::Tick`] when no input arrived, which lets the main loop
+//! drain browser and transfer channels every 100 ms.
+
+use std::time::{Duration, Instant};
 
 use color_eyre::eyre::Result;
-use crossterm::event::{self, Event as CrosstermEvent};
-use ratatui::crossterm::event::{KeyEvent, MouseEvent};
+use crossterm::event::{self, Event as CrosstermEvent, KeyEvent, KeyEventKind};
 
-/// Terminal events.
-#[derive(Clone, Copy, Debug)]
+/// Terminal-level event delivered to the application loop.
+#[derive(Debug, Clone)]
 pub enum Event {
-    /// Terminal tick.
+    /// Periodic tick; background channels are drained on this event.
     Tick,
-    /// Key press.
+    /// Key press or key repeat (release events are ignored).
     Key(KeyEvent),
-    /// Mouse click/scroll.
-    Mouse(MouseEvent),
-    /// Terminal resize.
+    /// Bracketed paste contents.
+    Paste(String),
+    /// Terminal resized; rendering adapts on the next frame.
     Resize(u16, u16),
 }
 
-/// Terminal event handler.
+/// Polls crossterm events and synthesises ticks.
 #[derive(Debug)]
 pub struct EventHandler {
-    /// Event sender channel.
-    #[allow(dead_code)]
-    sender: mpsc::Sender<Event>,
-    /// Event receiver channel.
-    receiver: mpsc::Receiver<Event>,
-    /// Event handler thread.
-    #[allow(dead_code)]
-    handler: thread::JoinHandle<()>,
+    tick_rate: Duration,
+    last_tick: Instant,
 }
 
 impl EventHandler {
-    pub fn new(tick_rate: u64) -> Self {
-        let tick_rate = Duration::from_millis(tick_rate);
-        let (sender, receiver) = mpsc::channel();
-        let handler = {
-            let sender = sender.clone();
-            thread::spawn(move || {
-                let mut last_tick = Instant::now();
-                loop {
-                    let timeout = tick_rate
-                        .checked_sub(last_tick.elapsed())
-                        .unwrap_or(tick_rate);
-
-                    if event::poll(timeout).expect("unable to poll for event") {
-                        match event::read().expect("unable to read event") {
-                            CrosstermEvent::Key(e) => {
-                                if e.kind == event::KeyEventKind::Press {
-                                    sender.send(Event::Key(e))
-                                } else {
-                                    Ok(()) // ignore KeyEventKind::Release on windows
-                                }
-                            }
-                            CrosstermEvent::Mouse(e) => sender.send(Event::Mouse(e)),
-                            CrosstermEvent::Resize(w, h) => sender.send(Event::Resize(w, h)),
-                            _ => unimplemented!(),
-                        }
-                        .expect("failed to send terminal event")
-                    }
-
-                    if last_tick.elapsed() >= tick_rate {
-                        sender.send(Event::Tick).expect("failed to send tick event");
-                        last_tick = Instant::now();
-                    }
-                }
-            })
-        };
+    /// Create a polling event handler with a tick interval in milliseconds.
+    pub fn new(tick_rate_ms: u64) -> Self {
         Self {
-            sender,
-            receiver,
-            handler,
+            tick_rate: Duration::from_millis(tick_rate_ms.max(1)),
+            last_tick: Instant::now(),
         }
     }
 
-    pub fn next(&self) -> Result<Event> {
-        Ok(self.receiver.recv()?)
+    /// Wait for the next terminal event or tick.
+    ///
+    /// Ignored crossterm events (focus changes, mouse, key releases) do not
+    /// produce an [`Event`]; polling continues until a useful event or tick.
+    pub fn next_event(&mut self) -> Result<Event> {
+        loop {
+            let timeout = self.tick_rate.saturating_sub(self.last_tick.elapsed());
+            if event::poll(timeout)? {
+                match event::read()? {
+                    CrosstermEvent::Key(key) => {
+                        if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                            return Ok(Event::Key(key));
+                        }
+                    }
+                    CrosstermEvent::Paste(text) => return Ok(Event::Paste(text)),
+                    CrosstermEvent::Resize(width, height) => {
+                        return Ok(Event::Resize(width, height));
+                    }
+                    _ => {}
+                }
+            }
+
+            if self.last_tick.elapsed() >= self.tick_rate {
+                self.last_tick = Instant::now();
+                return Ok(Event::Tick);
+            }
+        }
     }
 }
