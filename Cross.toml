@@ -1,0 +1,31 @@
+# cross（https://github.com/cross-rs/cross）交叉编译配置。
+# 用法：cross build --release --target x86_64-unknown-linux-musl
+# 前置条件：安装 cross 与 Docker/Podman，并为每个目标执行 rustup target add。
+#
+# 只保留 v0.1 主要验证的 Linux 目标；Windows/macOS 目标未验证，按需取消注释。
+# macOS 目标为实验性支持，需要设置 XCODE_VERSION。
+
+[build.env]
+passthrough = ["RUSTFLAGS", "RUST_BACKTRACE"]
+
+# ---- Linux musl：静态链接 ----
+[target.x86_64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/x86_64-unknown-linux-musl:main"
+
+[target.aarch64-unknown-linux-musl]
+image = "ghcr.io/cross-rs/aarch64-unknown-linux-musl:main"
+
+# ---- Linux gnu ----
+# [target.aarch64-unknown-linux-gnu]
+# image = "ghcr.io/cross-rs/aarch64-unknown-linux-gnu:main"
+
+# ---- Windows（未验证）----
+# [target.x86_64-pc-windows-gnu]
+# image = "ghcr.io/cross-rs/x86_64-pc-windows-gnu:main"
+
+# ---- macOS（实验性，未验证）----
+# [target.x86_64-apple-darwin]
+# image = "ghcr.io/cross-rs/x86_64-apple-darwin:main"
+
+# [target.aarch64-apple-darwin]
+# image = "ghcr.io/cross-rs/aarch64-apple-darwin:main"

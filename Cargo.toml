@@ -7,12 +7,24 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 authors = ["wangnan <wangn20@chinatelecom.cn>"]
+description = "A Rust TUI connection manager for SSH, SFTP and FTP with dual-pane file transfer"
+
+[lints]
+workspace = true
 
 [dependencies]
 color-eyre = "0.6.5"
 crossterm = "0.29.0"
+hex = "0.4"
 ratatui = "0.30.2"
 russh = { version = "0.62.6", features = ["async-trait"] }
+russh-sftp = "3.0.1"
 serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.10"
+suppaftp = "13.1.0"
+tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 toml = "1.1.4"
-toml_edit = { version = "0.25.13", features = ["serde"] }
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
