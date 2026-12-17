@@ -6,7 +6,7 @@
 //! represented as a decision (`ssh_to_launch` + `should_quit`) and executed by
 //! `main` only after the terminal has been restored.
 
-use std::{collections::VecDeque, path::PathBuf};
+use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 
 use color_eyre::eyre::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -14,15 +14,16 @@ use ratatui::widgets::TableState;
 
 use crate::{
     browser::{
-        ActivePane, BrowserSession, BrowserState, Pane, PaneEntry, PaneUpdate, RemoteRequestKind,
-        SessionEvent, UiResult, read_local_entries,
+        ActivePane, BrowserSession, BrowserState, Pane, PaneEntry, PaneUpdate, RemoteOperation,
+        RemoteRequestKind, SessionEvent, UiResult, read_local_entries,
     },
     config::{
         Config, ConfigStore, ConnType, Connection, known_hosts_path, save_config,
         validate_connection,
     },
     input::InputField,
-    remote::{RemoteKind, join_remote},
+    password_store::{PasswordStore, default_password_store},
+    remote::{RemoteKind, is_safe_component, join_remote},
     transfer::{TransferDirection, TransferManager, TransferOptions, TransferRequest},
 };
 
@@ -102,6 +103,39 @@ pub enum ConfirmAction {
         direction: TransferDirection,
         requests: Vec<TransferRequest>,
     },
+    /// Delete remote paths after explicit confirmation.
+    RemoteDelete {
+        paths: Vec<String>,
+    },
+    /// Paste copied/cut remote paths into a destination directory.
+    RemotePaste {
+        kind: ClipKind,
+        sources: Vec<String>,
+        dest: String,
+    },
+}
+
+/// Whether remote clipboard entries will be copied or moved on paste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipKind {
+    Copy,
+    Cut,
+}
+
+/// Action carried by a single-line input dialog.
+#[derive(Debug, Clone)]
+pub enum InputAction {
+    RemoteMkdir,
+    RemoteRename { from: String },
+}
+
+/// Single-line text input used for remote file operations.
+pub struct InputDialog {
+    pub title: String,
+    pub label: String,
+    pub value: InputField,
+    pub error: Option<String>,
+    pub action: InputAction,
 }
 
 /// A modal message (errors and informational notices).
@@ -114,6 +148,7 @@ pub struct MessageDialog {
 pub enum Dialog {
     Confirm(ConfirmDialog),
     Form(ConnectionForm),
+    Input(InputDialog),
     Message(MessageDialog),
     Help(HelpContext),
 }
@@ -307,6 +342,10 @@ pub struct App {
     pub transfers: Option<TransferManager>,
     pub transfer_panel: Option<TransferPanelState>,
     pub notice: Option<Notice>,
+    /// Remote paths staged by `c`/`x` for `v` paste.
+    pub remote_clipboard: Option<(ClipKind, Vec<String>)>,
+    /// Secure password store for all connection profiles.
+    pub password_store: Arc<dyn PasswordStore>,
     pub ssh_to_launch: Option<Connection>,
     pub should_quit: bool,
 }
@@ -316,10 +355,14 @@ impl App {
     /// effort; SFTP/FTP entry reports a readable error if it is unavailable.
     pub fn new(store: ConfigStore) -> Self {
         let known_hosts = known_hosts_path().ok();
-        Self::with_known_hosts(store, known_hosts)
+        Self::with_known_hosts(store, known_hosts, default_password_store())
     }
 
-    fn with_known_hosts(store: ConfigStore, known_hosts: Option<PathBuf>) -> Self {
+    fn with_known_hosts(
+        store: ConfigStore,
+        known_hosts: Option<PathBuf>,
+        password_store: Arc<dyn PasswordStore>,
+    ) -> Self {
         let mut app = Self {
             store,
             known_hosts,
@@ -332,13 +375,40 @@ impl App {
             transfers: None,
             transfer_panel: None,
             notice: None,
+            remote_clipboard: None,
+            password_store,
             ssh_to_launch: None,
             should_quit: false,
         };
+        app.migrate_legacy_passwords();
         for conn_type in ConnType::ALL {
             app.ensure_selection(conn_type);
         }
         app
+    }
+
+    /// Move passwords from legacy config entries into the secure store.
+    ///
+    /// They are cleared from in-memory config immediately; the config file is
+    /// rewritten without them on the next save.
+    fn migrate_legacy_passwords(&mut self) {
+        for conn_type in ConnType::ALL {
+            let connections = self.store.config.section_mut(conn_type);
+            for connection in connections.iter_mut() {
+                if connection.pwd.is_empty() {
+                    continue;
+                }
+                let legacy = std::mem::take(&mut connection.pwd);
+                let _ = self.password_store.set(connection, &legacy);
+            }
+        }
+    }
+
+    /// Connection profile with its password resolved for immediate use.
+    fn connection_for_use(&self, connection: &Connection) -> Connection {
+        let mut resolved = connection.clone();
+        resolved.pwd = self.password_store.get(connection).unwrap_or_default();
+        resolved
     }
 
     /// Load the store at `path` and construct the app.
@@ -369,7 +439,43 @@ impl App {
                 SessionEvent::Listed { request, result } => {
                     self.handle_listed(request, result);
                 }
+                SessionEvent::OpDone { request, result } => {
+                    self.handle_operation_done(request, result);
+                }
             }
+        }
+    }
+
+    fn handle_operation_done(&mut self, request: u64, result: UiResult<()>) {
+        let matches = self
+            .browser
+            .as_ref()
+            .is_some_and(|browser| browser.operation == Some(request));
+        if !matches {
+            return;
+        }
+        if let Some(browser) = self.browser.as_mut() {
+            browser.operation = None;
+            browser.remote.clear_marks();
+        }
+        match result {
+            Ok(()) => {
+                self.notice = Some(Notice::success("远程操作完成"));
+                if self
+                    .remote_clipboard
+                    .as_ref()
+                    .is_some_and(|(kind, _)| *kind == ClipKind::Cut)
+                {
+                    self.remote_clipboard = None;
+                }
+                if let Some(browser) = self.browser.as_mut()
+                    && !browser.remote_loading
+                    && let Err(message) = browser.request_remote_refresh()
+                {
+                    self.show_message("刷新远程目录失败", message);
+                }
+            }
+            Err(message) => self.show_message("远程操作失败", message),
         }
     }
 
@@ -547,7 +653,62 @@ impl App {
                 }
             }
             Dialog::Form(form) => self.handle_form_key(form, key),
+            Dialog::Input(input) => self.handle_input_key(input, key),
         }
+    }
+
+    fn handle_input_key(&mut self, mut input: InputDialog, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.dialog = Some(Dialog::Input(input));
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                self.submit_input(input);
+                return;
+            }
+            KeyCode::Left => input.value.move_left(),
+            KeyCode::Right => input.value.move_right(),
+            KeyCode::Home => input.value.move_home(),
+            KeyCode::End => input.value.move_end(),
+            KeyCode::Backspace => {
+                input.value.backspace();
+                input.error = None;
+            }
+            KeyCode::Delete => {
+                input.value.delete();
+                input.error = None;
+            }
+            KeyCode::Char(character) if !character.is_control() => {
+                input.value.insert_char(character);
+                input.error = None;
+            }
+            _ => {}
+        }
+        self.dialog = Some(Dialog::Input(input));
+    }
+
+    fn submit_input(&mut self, mut input: InputDialog) {
+        let name = input.value.value().trim().to_owned();
+        if !is_safe_component(&name) {
+            input.error = Some("名称无效：不能为空、包含路径分隔符或控制字符".to_owned());
+            self.dialog = Some(Dialog::Input(input));
+            return;
+        }
+        let Some(browser) = self.browser.as_ref() else {
+            return;
+        };
+        let cwd = browser.remote.cwd.clone();
+        let target = join_remote(&cwd, &name);
+        let op = match input.action {
+            InputAction::RemoteMkdir => RemoteOperation::Mkdir { path: target },
+            InputAction::RemoteRename { from } => RemoteOperation::Rename { from, to: target },
+        };
+        self.request_remote_op(op);
     }
 
     fn handle_form_key(&mut self, mut form: ConnectionForm, key: KeyEvent) {
@@ -610,7 +771,190 @@ impl App {
                 direction,
                 requests,
             } => self.enqueue_transfers(direction, requests),
+            ConfirmAction::RemoteDelete { paths } => {
+                self.request_remote_op(RemoteOperation::Delete { paths });
+            }
+            ConfirmAction::RemotePaste {
+                kind,
+                sources,
+                dest,
+            } => {
+                let op = match kind {
+                    ClipKind::Copy => RemoteOperation::Copy {
+                        sources,
+                        dest_dir: dest,
+                    },
+                    ClipKind::Cut => RemoteOperation::Move {
+                        sources,
+                        dest_dir: dest,
+                    },
+                };
+                self.request_remote_op(op);
+            }
         }
+    }
+
+    fn request_remote_op(&mut self, op: RemoteOperation) {
+        let Some(browser) = self.browser.as_mut() else {
+            return;
+        };
+        if browser.remote.cwd.is_empty() || browser.remote_loading || browser.operation.is_some() {
+            self.notice = Some(Notice::info("远程目录或操作正在处理，请稍候"));
+            return;
+        }
+        match browser.request_operation(op) {
+            Ok(true) => self.notice = Some(Notice::info("远程操作已提交")),
+            Ok(false) => {}
+            Err(message) => self.show_message("无法执行远程操作", message),
+        }
+    }
+
+    fn remote_sources(&self) -> UiResult<Vec<String>> {
+        let Some(browser) = self.browser.as_ref() else {
+            return Err("未建立远程连接".to_owned());
+        };
+        let entries = browser.remote.transfer_entries();
+        if entries.is_empty() {
+            return Err("没有选中的远程条目".to_owned());
+        }
+        if let Some(entry) = entries.iter().find(|entry| !is_safe_component(&entry.name)) {
+            return Err(format!("文件名不安全，拒绝操作：{}", entry.name));
+        }
+        Ok(entries
+            .iter()
+            .map(|entry| join_remote(&browser.remote.cwd, &entry.name))
+            .collect())
+    }
+
+    fn remote_ready(&self) -> bool {
+        self.browser.as_ref().is_some_and(|browser| {
+            !browser.remote.cwd.is_empty() && !browser.remote_loading && browser.operation.is_none()
+        })
+    }
+
+    fn request_remote_mkdir(&mut self) {
+        if !self.remote_ready() {
+            return;
+        }
+        self.dialog = Some(Dialog::Input(InputDialog {
+            title: "新建远程目录".to_owned(),
+            label: "目录名称".to_owned(),
+            value: InputField::default(),
+            error: None,
+            action: InputAction::RemoteMkdir,
+        }));
+    }
+
+    fn request_remote_rename(&mut self) {
+        if !self.remote_ready() {
+            return;
+        }
+        let from = {
+            let Some(browser) = self.browser.as_ref() else {
+                return;
+            };
+            let Some(entry) = browser.remote.selected_entry() else {
+                self.notice = Some(Notice::info("没有选中的远程条目"));
+                return;
+            };
+            if !is_safe_component(&entry.name) {
+                self.notice = Some(Notice::error("选中的文件名不安全，拒绝重命名"));
+                return;
+            }
+            join_remote(&browser.remote.cwd, &entry.name)
+        };
+        self.dialog = Some(Dialog::Input(InputDialog {
+            title: "重命名远程条目".to_owned(),
+            label: "新名称".to_owned(),
+            value: InputField::default(),
+            error: None,
+            action: InputAction::RemoteRename { from },
+        }));
+    }
+
+    fn request_remote_delete(&mut self) {
+        if !self.remote_ready() {
+            return;
+        }
+        let paths = match self.remote_sources() {
+            Ok(paths) => paths,
+            Err(message) => {
+                self.notice = Some(Notice::error(message));
+                return;
+            }
+        };
+        let count = paths.len();
+        let preview = paths
+            .iter()
+            .take(5)
+            .map(|path| format!("  {path}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.dialog = Some(Dialog::Confirm(ConfirmDialog {
+            title: "确认删除远程条目".to_owned(),
+            message: format!(
+                "确定删除以下 {count} 个远程条目吗？目录会递归删除。\n{preview}\n\n此操作不可撤销。"
+            ),
+            confirm_label: "删除".to_owned(),
+            action: ConfirmAction::RemoteDelete { paths },
+        }));
+    }
+
+    fn stage_remote_clipboard(&mut self, kind: ClipKind) {
+        if !self.remote_ready() {
+            return;
+        }
+        match self.remote_sources() {
+            Ok(paths) => {
+                let count = paths.len();
+                self.remote_clipboard = Some((kind, paths));
+                self.notice = Some(Notice::info(format!(
+                    "已{} {count} 个远程条目",
+                    if kind == ClipKind::Copy {
+                        "复制"
+                    } else {
+                        "剪切"
+                    }
+                )));
+            }
+            Err(message) => self.notice = Some(Notice::error(message)),
+        }
+    }
+
+    fn paste_remote_clipboard(&mut self) {
+        if !self.remote_ready() {
+            return;
+        }
+        let Some((kind, sources)) = self.remote_clipboard.clone() else {
+            self.notice = Some(Notice::info("剪贴板为空，请先按 c 或 x"));
+            return;
+        };
+        let dest = self
+            .browser
+            .as_ref()
+            .map(|browser| browser.remote.cwd.clone())
+            .unwrap_or_default();
+        if kind == ClipKind::Copy {
+            self.request_remote_op(RemoteOperation::Copy {
+                sources,
+                dest_dir: dest,
+            });
+            return;
+        }
+        self.dialog = Some(Dialog::Confirm(ConfirmDialog {
+            title: "确认移动远程条目".to_owned(),
+            message: format!(
+                "确定将 {} 个远程条目移动到 {} 吗？\n目标已存在时操作会失败，不会覆盖。",
+                sources.len(),
+                dest
+            ),
+            confirm_label: "移动".to_owned(),
+            action: ConfirmAction::RemotePaste {
+                kind,
+                sources,
+                dest,
+            },
+        }));
     }
 
     fn commit_config(&mut self, candidate: Config) -> UiResult<()> {
@@ -623,7 +967,7 @@ impl App {
     fn submit_form(&mut self, mut form: ConnectionForm) {
         let protocol = form.protocol;
         let mode = form.mode;
-        let connection = match form.to_connection() {
+        let mut connection = match form.to_connection() {
             Ok(connection) => connection,
             Err(message) => {
                 form.error = Some(message);
@@ -631,6 +975,13 @@ impl App {
                 return;
             }
         };
+
+        let password = std::mem::take(&mut connection.pwd);
+        if let Err(error) = self.password_store.set(&connection, &password) {
+            form.error = Some(error);
+            self.dialog = Some(Dialog::Form(form));
+            return;
+        }
 
         let mut candidate = self.store.config.clone();
         let new_index = match mode {
@@ -688,11 +1039,13 @@ impl App {
             self.show_message("删除失败", format!("找不到连接「{name}」"));
             return;
         };
+        let removed = section[index].clone();
         section.remove(index);
         if let Err(error) = self.commit_config(candidate) {
             self.show_message("保存配置失败", error);
             return;
         }
+        self.password_store.delete(&removed);
         let remaining = self.store.config.section(conn_type).len();
         let state = &mut self.list_states[conn_type.index()];
         if remaining == 0 {
@@ -802,10 +1155,11 @@ impl App {
     }
 
     fn connect_selected(&mut self) {
-        let Some((_index, connection)) = self.selected_connection() else {
+        let Some((_index, stored)) = self.selected_connection() else {
             self.notice = Some(Notice::info("没有选中的连接"));
             return;
         };
+        let connection = self.connection_for_use(&stored);
         match connection.conn_type {
             ConnType::Ssh => {
                 self.dialog = Some(Dialog::Confirm(ConfirmDialog {
@@ -903,6 +1257,9 @@ impl App {
                 }
                 'e' => match self.selected_connection() {
                     Some((index, connection)) => {
+                        let pwd = self.password_store.get(&connection).unwrap_or_default();
+                        let mut connection = connection;
+                        connection.pwd = pwd;
                         self.dialog = Some(Dialog::Form(ConnectionForm::edit(
                             self.tab,
                             index,
@@ -964,6 +1321,12 @@ impl App {
                 'u' => self.prepare_transfers(TransferDirection::Upload),
                 'd' => self.prepare_transfers(TransferDirection::Download),
                 't' => self.toggle_transfer_panel(),
+                'n' => self.request_remote_mkdir(),
+                'D' => self.request_remote_delete(),
+                'e' => self.request_remote_rename(),
+                'c' => self.stage_remote_clipboard(ClipKind::Copy),
+                'x' => self.stage_remote_clipboard(ClipKind::Cut),
+                'v' => self.paste_remote_clipboard(),
                 _ => {}
             },
             _ => {}
@@ -1466,6 +1829,7 @@ fn display_text(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::config::{Connection, TransferConfig};
+    use crate::password_store::MemoryPasswordStore;
     use crossterm::event::KeyEventKind;
     use tempfile::TempDir;
 
@@ -1497,7 +1861,11 @@ mod tests {
             path: dir.path().join("config.toml"),
             config,
         };
-        let app = App::with_known_hosts(store, Some(dir.path().join("known_hosts")));
+        let app = App::with_known_hosts(
+            store,
+            Some(dir.path().join("known_hosts")),
+            Arc::new(MemoryPasswordStore::new()),
+        );
         (app, dir)
     }
 
@@ -1563,9 +1931,23 @@ mod tests {
         assert_eq!(saved.host, "sftp.example.com");
         assert_eq!(saved.port, 2222);
         assert_eq!(saved.user, "uploader");
-        assert_eq!(saved.pwd, "secret");
+        assert!(saved.pwd.is_empty(), "password must not live in config");
         assert_eq!(saved.conn_type, ConnType::Sftp);
         assert_eq!(app.list_states[ConnType::Sftp.index()].selected(), Some(0));
+        assert_eq!(
+            app.password_store.get(saved).as_deref(),
+            Some("secret"),
+            "password should be in the secure store"
+        );
+        let written = std::fs::read_to_string(&app.store.path).unwrap();
+        assert!(
+            !written.contains("secret"),
+            "config must not contain plaintext"
+        );
+        assert!(
+            !written.contains("pwd"),
+            "config must not contain a pwd field"
+        );
         assert!(
             app.notice
                 .as_ref()
@@ -1927,5 +2309,90 @@ mod tests {
         let mut empty = TransferPanelState::new();
         empty.move_wrap(1, 0);
         assert_eq!(empty.selected(), 0);
+    }
+
+    fn app_with_remote_browser(entries: Vec<PaneEntry>) -> App {
+        let (mut app, _dir) = test_app(Config::default());
+        let browser = BrowserState::new(
+            sample_connection(ConnType::Sftp, "sftp", "sftp.example.com"),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+            BrowserSession::for_test(),
+        );
+        let mut browser = browser;
+        browser.remote.cwd = "/srv".to_owned();
+        browser
+            .remote
+            .replace_entries(entries, PaneUpdate::Navigate);
+        browser.remote_loading = false;
+        browser.active = ActivePane::Remote;
+        app.browser = Some(browser);
+        app.screen = Screen::Browser;
+        app
+    }
+
+    #[test]
+    fn remote_operation_keys_open_dialogs_and_stage_clipboard() {
+        let mut app = app_with_remote_browser(vec![
+            PaneEntry::new("alpha", RemoteKind::Directory, 0),
+            PaneEntry::new("note.txt", RemoteKind::File, 3),
+        ]);
+
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Input(ref input)) if input.title == "新建远程目录"
+        ));
+        press(&mut app, KeyCode::Esc);
+
+        press(&mut app, KeyCode::Char('e'));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Input(ref input)) if input.title == "重命名远程条目"
+        ));
+        press(&mut app, KeyCode::Esc);
+
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(
+            app.remote_clipboard
+                .as_ref()
+                .map(|(kind, paths)| (*kind, paths.clone())),
+            Some((ClipKind::Copy, vec!["/srv/alpha".to_owned()]))
+        );
+
+        app.browser.as_mut().unwrap().remote.select_index(1);
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(
+            app.remote_clipboard
+                .as_ref()
+                .map(|(kind, paths)| (*kind, paths.clone())),
+            Some((ClipKind::Cut, vec!["/srv/note.txt".to_owned()]))
+        );
+
+        press(&mut app, KeyCode::Char('v'));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Confirm(ref confirm)) if confirm.title == "确认移动远程条目"
+        ));
+        press(&mut app, KeyCode::Esc);
+
+        press(&mut app, KeyCode::Char('D'));
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Confirm(ref confirm)) if confirm.title == "确认删除远程条目"
+        ));
+    }
+
+    #[test]
+    fn remote_name_input_rejects_unsafe_names() {
+        let mut app = app_with_remote_browser(vec![PaneEntry::new("a.txt", RemoteKind::File, 1)]);
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "bad/name");
+        press(&mut app, KeyCode::Enter);
+        match &app.dialog {
+            Some(Dialog::Input(input)) => assert!(input.error.is_some()),
+            _ => panic!("input dialog should remain open"),
+        }
+        press(&mut app, KeyCode::Esc);
     }
 }

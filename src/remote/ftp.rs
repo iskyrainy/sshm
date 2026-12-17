@@ -34,7 +34,7 @@ use crate::{
     config::Connection,
     remote::{
         CANCELLED_MESSAGE, CHUNK_SIZE, CONNECT_TIMEOUT, REQUEST_TIMEOUT, RemoteEntry, RemoteKind,
-        RemoteListing, normalize_remote,
+        RemoteListing, join_remote, normalize_remote,
     },
 };
 
@@ -641,6 +641,125 @@ impl FtpClient {
             .finish()
             .wrap_err_with(|| format!("FTP 校验读取完成应答失败：{remote}（{endpoint}）"))?;
         Ok(hex::encode(hasher.finalize()))
+    }
+
+    /// Whether a remote path exists, looked up in its parent listing.
+    pub async fn path_exists(&mut self, remote: &str) -> Result<bool> {
+        let endpoint = self.endpoint.clone();
+        let (parent, name) = split_remote_file_path(remote)
+            .wrap_err_with(|| format!("FTP 查询路径失败：{remote:?}（{endpoint}）"))?;
+        let listing = self.list_dir(&parent).await?;
+        Ok(listing.entries.iter().any(|entry| entry.name == name))
+    }
+
+    /// Create an empty directory under an existing parent.
+    pub async fn create_dir(&mut self, remote: &str) -> Result<()> {
+        let endpoint = self.endpoint.clone();
+        let (parent, name) = split_remote_file_path(remote)
+            .wrap_err_with(|| format!("FTP 创建目录路径无效：{remote:?}（{endpoint}）"))?;
+        self.stream
+            .cwd(&parent)
+            .wrap_err_with(|| format!("FTP 切换创建目录父目录失败：{parent}（{endpoint}）"))?;
+        self.stream
+            .mkdir(&name)
+            .wrap_err_with(|| format!("FTP 创建目录失败：{remote}（{endpoint}）"))
+    }
+
+    /// Delete a file, symlink, or directory tree.
+    ///
+    /// A path's type is read from its parent listing; symlinks are removed with
+    /// `DELE` and never followed. There is no rollback on partial failure.
+    pub async fn delete_path(&mut self, remote: &str) -> Result<()> {
+        let endpoint = self.endpoint.clone();
+        let (parent, name) = split_remote_file_path(remote)
+            .wrap_err_with(|| format!("FTP 删除路径无效：{remote:?}（{endpoint}）"))?;
+        let kind = self
+            .entry_kind(&parent, &name)
+            .await?
+            .ok_or_else(|| color_eyre::eyre::eyre!("FTP 路径不存在：{remote}（{endpoint}）"))?;
+
+        if kind == RemoteKind::Directory {
+            let listing = self.list_dir(remote).await?;
+            for entry in listing.entries {
+                let child = join_remote(&listing.path, &entry.name);
+                Box::pin(self.delete_path(&child)).await?;
+            }
+            self.stream
+                .cwd(&parent)
+                .wrap_err_with(|| format!("FTP 切换删除父目录失败：{parent}（{endpoint}）"))?;
+            self.stream
+                .rmdir(&name)
+                .wrap_err_with(|| format!("FTP 删除目录失败：{remote}（{endpoint}）"))
+        } else {
+            self.stream
+                .cwd(&parent)
+                .wrap_err_with(|| format!("FTP 切换删除父目录失败：{parent}（{endpoint}）"))?;
+            self.stream
+                .rm(&name)
+                .wrap_err_with(|| format!("FTP 删除文件失败：{remote}（{endpoint}）"))
+        }
+    }
+
+    /// Rename or move a path within the same FTP server.
+    pub async fn rename_path(&mut self, from: &str, to: &str) -> Result<()> {
+        let endpoint = self.endpoint.clone();
+        self.stream
+            .rename(from, to)
+            .wrap_err_with(|| format!("FTP 重命名失败：{endpoint} 从 {from} 到 {to}"))
+    }
+
+    /// Copy a file or directory tree within the same FTP server, via a local
+    /// temporary file. Symlinks and special files are rejected; an existing
+    /// destination is an error. There is no rollback on partial failure.
+    pub async fn copy_path(&mut self, from: &str, to: &str) -> Result<()> {
+        let endpoint = self.endpoint.clone();
+        if self.path_exists(to).await? {
+            bail!("FTP 目标已存在：{endpoint} 路径 {to}");
+        }
+        let (parent, name) = split_remote_file_path(from)
+            .wrap_err_with(|| format!("FTP 复制路径无效：{from:?}（{endpoint}）"))?;
+        let kind = self
+            .entry_kind(&parent, &name)
+            .await?
+            .ok_or_else(|| color_eyre::eyre::eyre!("FTP 路径不存在：{from}（{endpoint}）"))?;
+
+        match kind {
+            RemoteKind::Directory => {
+                let listing = self.list_dir(from).await?;
+                self.ensure_dir(to).await?;
+                for entry in listing.entries {
+                    let child_from = join_remote(&listing.path, &entry.name);
+                    let child_to = join_remote(to, &entry.name);
+                    Box::pin(self.copy_path(&child_from, &child_to)).await?;
+                }
+                Ok(())
+            }
+            RemoteKind::File => {
+                let temporary = tempfile::NamedTempFile::new()
+                    .wrap_err_with(|| "创建本地临时文件失败（远程复制）".to_owned())?;
+                let cancel = AtomicBool::new(false);
+                let mut progress = |_bytes: u64| {};
+                self.download_file(from, temporary.path(), &cancel, &mut progress)
+                    .await?;
+                self.upload_file(temporary.path(), to, &cancel, &mut progress)
+                    .await?;
+                Ok(())
+            }
+            RemoteKind::Symlink | RemoteKind::Other => bail!(
+                "FTP 不支持复制该类型：{endpoint} 路径 {from}（{}）",
+                kind.label()
+            ),
+        }
+    }
+
+    /// Look up one entry's kind in a parent directory listing.
+    async fn entry_kind(&mut self, parent: &str, name: &str) -> Result<Option<RemoteKind>> {
+        let listing = self.list_dir(parent).await?;
+        Ok(listing
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .map(|entry| entry.kind))
     }
 }
 

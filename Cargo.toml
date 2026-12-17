@@ -16,15 +16,16 @@ workspace = true
 color-eyre = "0.6.5"
 crossterm = "0.29.0"
 hex = "0.4"
+keyring = "4.2.0"
 ratatui = "0.30.2"
 russh = { version = "0.62.6", features = ["async-trait"] }
 russh-sftp = "3.0.1"
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.10"
 suppaftp = "13.1.0"
+tempfile = "3"
 tokio = { version = "1.54", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 toml = "1.1.4"
 unicode-width = "0.2"
 
 [dev-dependencies]
-tempfile = "3"
