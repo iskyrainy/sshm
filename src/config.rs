@@ -101,8 +101,9 @@ pub struct Connection {
     pub host: String,
     pub port: u16,
     pub user: String,
-    /// Plain-text password. An empty value means "no stored password".
-    #[serde(default)]
+    /// Legacy password read from old configs; never serialized. New passwords
+    /// live in the operating system credential store.
+    #[serde(default, skip_serializing)]
     pub pwd: String,
 }
 
@@ -477,8 +478,14 @@ pwd = "secret"
         let text = toml::to_string_pretty(&config).unwrap();
         assert!(!text.contains("ftp ="));
         assert!(text.contains("[[ssh]]"));
+        assert!(!text.contains("pwd"), "password must not be serialized");
+        assert!(!text.contains("secret"), "password must not be serialized");
+        let mut expected = config.clone();
+        for connection in [&mut expected.ssh[0], &mut expected.sftp[0]] {
+            connection.pwd.clear();
+        }
         let again = Config::from_toml_str(&text).unwrap();
-        assert_eq!(config, again);
+        assert_eq!(expected, again);
     }
 
     #[test]
@@ -654,7 +661,13 @@ user = "u"
         assert!(path.exists());
 
         let loaded = ConfigStore::load(&path).unwrap();
-        assert_eq!(loaded.config, store.config);
+        assert!(loaded.config.ssh[0].pwd.is_empty());
+        let mut expected = store.config.clone();
+        expected.ssh[0].pwd.clear();
+        assert_eq!(loaded.config, expected);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("pwd"));
+        assert!(!text.contains("pw"));
 
         let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
             .unwrap()

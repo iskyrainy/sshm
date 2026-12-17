@@ -39,6 +39,29 @@ pub fn report_text(error: &color_eyre::eyre::Report) -> String {
 pub enum SessionCommand {
     /// List `path` and tag the response with `request`.
     List { request: u64, path: String },
+    /// Run a remote file operation and tag the response with `request`.
+    Op { request: u64, op: RemoteOperation },
+}
+
+/// A remote file-management operation requested from the browser UI.
+#[derive(Debug, Clone)]
+pub enum RemoteOperation {
+    /// Create one directory.
+    Mkdir { path: String },
+    /// Delete files/directories (directories recursively).
+    Delete { paths: Vec<String> },
+    /// Rename a single path.
+    Rename { from: String, to: String },
+    /// Copy paths into a destination directory.
+    Copy {
+        sources: Vec<String>,
+        dest_dir: String,
+    },
+    /// Move paths into a destination directory.
+    Move {
+        sources: Vec<String>,
+        dest_dir: String,
+    },
 }
 
 /// An event sent from the browser worker back to the UI.
@@ -51,6 +74,8 @@ pub enum SessionEvent {
         request: u64,
         result: UiResult<RemoteListing>,
     },
+    /// Result of a remote file operation.
+    OpDone { request: u64, result: UiResult<()> },
 }
 
 /// Chat channel pair for one remote browsing connection.
@@ -84,6 +109,13 @@ impl BrowserSession {
     pub fn request_list(&self, request: u64, path: String) -> bool {
         self.commands
             .send(SessionCommand::List { request, path })
+            .is_ok()
+    }
+
+    /// Queue a remote file operation. Returns false if the worker is gone.
+    pub fn request_op(&self, request: u64, op: RemoteOperation) -> bool {
+        self.commands
+            .send(SessionCommand::Op { request, op })
             .is_ok()
     }
 
@@ -140,15 +172,140 @@ fn browser_worker(
         }
     }
 
-    while let Ok(SessionCommand::List { request, path }) = commands.recv() {
-        let result = list_with_reconnect(&runtime, &mut client, &connection, &known_hosts, &path);
-        if events
-            .send(SessionEvent::Listed { request, result })
-            .is_err()
-        {
+    while let Ok(command) = commands.recv() {
+        let event = match command {
+            SessionCommand::List { request, path } => {
+                let result =
+                    list_with_reconnect(&runtime, &mut client, &connection, &known_hosts, &path);
+                SessionEvent::Listed { request, result }
+            }
+            SessionCommand::Op { request, op } => {
+                let result =
+                    operation_with_reconnect(&runtime, &mut client, &connection, &known_hosts, &op);
+                SessionEvent::OpDone { request, result }
+            }
+        };
+        if events.send(event).is_err() {
             break;
         }
     }
+}
+
+/// Run one remote file operation, reconnecting once if it fails.
+///
+/// Operations are not transactional: if a multi-entry operation partially
+/// succeeds before a failure, earlier changes remain. A failed reconnection
+/// reports both the operation error and the reconnect error.
+fn operation_with_reconnect(
+    runtime: &tokio::runtime::Runtime,
+    client: &mut RemoteClient,
+    connection: &Connection,
+    known_hosts: &Path,
+    op: &RemoteOperation,
+) -> UiResult<()> {
+    let first = runtime.block_on(execute_remote_operation(client, op));
+    if first.is_ok() {
+        return Ok(());
+    }
+    let first_error = first.expect_err("checked above");
+    match runtime.block_on(RemoteClient::connect(connection, known_hosts)) {
+        Ok(mut fresh) => {
+            let retry = runtime.block_on(execute_remote_operation(&mut fresh, op));
+            *client = fresh;
+            retry.map_err(|retry_error| format!("{first_error}（重连后重试仍失败：{retry_error}）"))
+        }
+        Err(reconnect_error) => Err(format!(
+            "{first_error}（尝试重新连接失败：{}）",
+            report_text(&reconnect_error)
+        )),
+    }
+}
+
+async fn execute_remote_operation(client: &mut RemoteClient, op: &RemoteOperation) -> UiResult<()> {
+    fn inside(source: &str, destination: &str) -> bool {
+        let from = crate::remote::normalize_remote(source);
+        let to = crate::remote::normalize_remote(destination);
+        if from == "/" {
+            return true;
+        }
+        to == from || to.starts_with(&format!("{from}/"))
+    }
+
+    let outcome = match op {
+        RemoteOperation::Mkdir { path } => client.create_dir(path).await,
+        RemoteOperation::Delete { paths } => {
+            let mut result = Ok(());
+            for path in paths {
+                if let Err(error) = client.delete_path(path).await {
+                    result = Err(error);
+                    break;
+                }
+            }
+            result
+        }
+        RemoteOperation::Rename { from, to } => {
+            if inside(from, to) {
+                return Err("目标不能位于源目录内部".to_owned());
+            }
+            if client
+                .path_exists(to)
+                .await
+                .map_err(|error| report_text(&error))?
+            {
+                return Err(format!("目标已存在，不覆盖：{to}"));
+            }
+            client.rename_path(from, to).await
+        }
+        RemoteOperation::Copy { sources, dest_dir } => {
+            let mut result = Ok(());
+            for source in sources {
+                let name = source.rsplit('/').next().unwrap_or(source);
+                let target = crate::remote::join_remote(dest_dir, name);
+                if inside(source, &target) {
+                    result = Err(color_eyre::eyre::eyre!("目标不能位于源目录内部"));
+                    break;
+                }
+                if client
+                    .path_exists(&target)
+                    .await
+                    .map_err(|error| report_text(&error))?
+                {
+                    result = Err(color_eyre::eyre::eyre!("目标已存在，不覆盖：{target}"));
+                    break;
+                }
+                if let Err(error) = client.copy_path(source, &target).await {
+                    result = Err(error);
+                    break;
+                }
+            }
+            result
+        }
+        RemoteOperation::Move { sources, dest_dir } => {
+            let mut result = Ok(());
+            for source in sources {
+                let name = source.rsplit('/').next().unwrap_or(source);
+                let target = crate::remote::join_remote(dest_dir, name);
+                if inside(source, &target) {
+                    result = Err(color_eyre::eyre::eyre!("目标不能位于源目录内部"));
+                    break;
+                }
+                if client
+                    .path_exists(&target)
+                    .await
+                    .map_err(|error| report_text(&error))?
+                {
+                    result = Err(color_eyre::eyre::eyre!("目标已存在，不覆盖：{target}"));
+                    break;
+                }
+                if let Err(error) = client.rename_path(source, &target).await {
+                    result = Err(error);
+                    break;
+                }
+            }
+            result
+        }
+    };
+    outcome.map_err(|error| report_text(&error))
 }
 
 /// List `path`, reconnecting once if the existing session fails.
@@ -459,6 +616,8 @@ pub struct BrowserState {
     pub remote_loading: bool,
     /// The remote request in flight, if any.
     pub pending: Option<PendingRemote>,
+    /// The remote file operation in flight, if any.
+    pub operation: Option<u64>,
     /// A transfer reached a terminal state; refresh when possible.
     pub refresh_local: bool,
     pub refresh_remote: bool,
@@ -487,6 +646,7 @@ impl BrowserState {
             session,
             remote_loading: true,
             pending: None,
+            operation: None,
             refresh_local: false,
             refresh_remote: false,
             show_hidden: false,
@@ -570,6 +730,21 @@ impl BrowserState {
         }
         let path = self.remote.cwd.clone();
         self.request_remote(RemoteRequestKind::Refresh, path)
+    }
+
+    /// Queue a remote file operation. Returns `Ok(false)` when another
+    /// operation or listing is already in flight.
+    pub fn request_operation(&mut self, op: RemoteOperation) -> UiResult<bool> {
+        if self.remote_loading || self.operation.is_some() {
+            return Err("远程目录或操作正在处理，请稍候".to_owned());
+        }
+        let request = self.next_request;
+        self.next_request = self.next_request.wrapping_add(1);
+        if !self.session.request_op(request, op) {
+            return Err("浏览线程已退出，请返回后重新连接".to_owned());
+        }
+        self.operation = Some(request);
+        Ok(true)
     }
 
     /// Re-read the local current directory.
@@ -847,6 +1022,35 @@ mod tests {
         assert_eq!(pane.selected_name(), Some("b.txt"));
         pane.restore_selection(None, None);
         assert_eq!(pane.selected_name(), Some("dir"));
+    }
+
+    #[test]
+    fn remote_operations_are_queued_and_tracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut browser, commands) = test_browser(
+            dir.path().to_path_buf(),
+            Vec::new(),
+            "/srv",
+            vec![entry("a.txt", RemoteKind::File, 1)],
+        );
+        let op = RemoteOperation::Mkdir {
+            path: "/srv/new".to_owned(),
+        };
+        assert!(browser.request_operation(op).unwrap());
+        assert!(browser.operation.is_some());
+        match commands.recv().unwrap() {
+            SessionCommand::Op { request, op } => {
+                assert_eq!(Some(request), browser.operation);
+                assert!(matches!(op, RemoteOperation::Mkdir { .. }));
+            }
+            other => panic!("expected Op command, got {other:?}"),
+        }
+        // A second operation cannot be started until the first completes.
+        assert!(
+            browser
+                .request_operation(RemoteOperation::Delete { paths: vec![] })
+                .is_err()
+        );
     }
 
     #[test]

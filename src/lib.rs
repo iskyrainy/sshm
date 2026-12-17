@@ -15,6 +15,9 @@ pub mod config;
 /// Single-line form input.
 pub mod input;
 
+/// Secure password storage.
+pub mod password_store;
+
 /// Protocol backends (SFTP and FTP).
 pub mod remote;
 

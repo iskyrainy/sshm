@@ -33,6 +33,7 @@ src/
 ├── lib.rs             模块导出，供测试和 main 使用
 ├── cli.rs             参数解析与帮助文本（纯函数、可单测）
 ├── config.rs          ConnType/Connection/Config；校验；ConfigStore；原子写；路径发现
+├── password_store.rs  密码存储抽象：keyring / 内存模式；凭据键；旧 pwd 迁移
 ├── event.rs           crossterm 事件轮询与 100 ms tick；不存在终端事件线程
 ├── tui.rs             Terminal 封装与绘制入口
 ├── input.rs           单行输入：Unicode 编辑、光标、掩码、可见窗口
@@ -56,7 +57,7 @@ docs/                  需求、系统设计、使用与开发指南
 | 线程 | 生命周期 | 通信 |
 | --- | --- | --- |
 | 主线程 | 进程全程 | 轮询终端事件，100 ms tick 排空后台事件，渲染，读写本地目录与配置 |
-| 浏览 worker | 进入 SFTP/FTP 浏览时创建 | 命令 channel（`List`）→ 事件 channel（`Ready`/`Listed`）；每个命令的远程列表在 current-thread Tokio runtime 上执行 |
+| 浏览 worker | 进入 SFTP/FTP 浏览时创建 | 命令 channel（`List`/`Op`）→ 事件 channel（`Ready`/`Listed`/`OpDone`）；列目录与远程文件操作都在 current-thread Tokio runtime 上执行，失败后重连重试一次 |
 | 传输工作池 | 进入浏览时创建 N 个（`[transfer].parallel`，默认 4，上限 16） | manager 将 `TransferJob`（含 `Arc<AtomicBool>` 取消标志）压入共享 FIFO 队列；空闲 worker 领取并在自己的 current-thread runtime/连接上执行 → 共享事件 channel（Connecting/Preparing/Started/Progress/Finished/Failed/Cancelled） |
 
 主线程不创建终端事件线程：`EventHandler::next_event` 使用 `crossterm::event::poll` 与弱超时合成 Tick。这样 SSH 交接前没有后台线程仍在读取 stdin，子进程可以独占终端输入。
@@ -65,6 +66,9 @@ docs/                  需求、系统设计、使用与开发指南
 
 - UI 线程不执行网络 I/O；本地目录读取是同步的，远程连接、列目录、传输全部在后台线程。
 - `BrowserSession` 对失败的一次 `list_dir` 会用新建连接重连并重试一次；重连失败/重试失败才上报 UI。UI 保留失败前的远程目录。
+- 远程文件操作（`n`/`D`/`e`/`c`/`x`/`v`）通过 `SessionCommand::Op` 提交给同一浏览 worker，完成事件为 `SessionEvent::OpDone`；`BrowserState.operation` 跟踪进行中的请求，与列表请求互斥。
+- 远程操作以远程标记为多选来源，无标记时用高亮项；目标已存在一律失败、不覆盖；操作非事务，不回滚；复制拒绝符号链接/特殊文件，删除按链接本身移除。
+- 凭据键为 `协议|user@host:port`（服务 `sshm`），不含显示名，重命名不丢密码；`SSHM_PASSWORD_STORE=memory` 使用进程内非持久存储；启动时把旧配置 `pwd` 迁移到存储并从内存清除，下一次保存后 TOML 不含 `pwd`。
 - 每个传输任务建立独立连接；浏览连接与传输连接不共享，传输期间仍可浏览。
 - 共享队列最多由 `parallel` 个 worker 同时消费；任务不绑定线程。续传/校验由 `TransferOptions { parallelism, verify, resume }` 控制，App 从 `[transfer]` 构造后传给 `TransferManager::new_with_options()`。
 - 续传按文件进行：用远端/本地目标当前大小决定从 offset 继续、校验后跳过或从 0 重传；完整目标校验失败自动从 0 重传一次，续传后校验失败不自动重试。校验期间不增加字节进度，`current_file` 显示"校验：…"。
@@ -97,14 +101,15 @@ cargo test --all-targets           # 同时编译测试目标
 当前测试组成：
 
 - 配置：发现优先级、`[transfer]` 默认值/边界/序列化、归一化、校验、TOML 往返、保存权限、失败不覆盖旧文件。
+- 密码存储：内存存储读写/清空、凭据键重命名不变、端点变化不读旧凭据、配置序列化不含 `pwd`、启动时旧 `pwd` 迁移、保存后 TOML 不含明文密码。
 - 输入：编辑、控制字符过滤、宽字符显示、掩码、滚动窗口。
 - 路径与协议解析：SFTP 类型/known_hosts TOFU 与密钥变化拒绝；FTP MLSD/POSIX/DOS 解析、回退错误、路径拆分、取消消息。
 - 传输：上传/下载计划（嵌套目录、空目录、符号链接/特殊文件跳过、非法名称、取消）、选项默认/边界、续传决策、本地 SHA-256、校验不匹配错误、状态迁移、进度百分比、并行上限/队列排空、Drop 取消、事件同步。
-- App：标签独立选择、表单新增/校验/编辑/删除、SSH 确认、退出确认、空列表安全、帮助、粘贴、配置持久化、`[transfer]` 映射与确认文本；浏览器 `h` 切换隐藏文件、上下键首尾循环、连接与传输面板列表循环、目录导航栈恢复。
+- App：标签独立选择、表单新增/校验/编辑/删除、SSH 确认、退出确认、空列表安全、帮助、粘贴、配置持久化、`[transfer]` 映射与确认文本；浏览器 `h` 切换隐藏文件、上下键首尾循环、连接与传输面板列表循环、目录导航栈恢复；远程操作按键（`n`/`D`/`e`/`c`/`x`/`v`）打开输入框/确认框、暂存剪贴板、`OpDone` 后清理标记与剪切剪贴板。
 - UI：用 `ratatui::TestBackend` 在 80×24 下渲染连接管理/空状态/表格/表单/确认/消息/帮助/双栏/传输面板，并覆盖 40×10/40×12 不 panic；断言关键文本存在、帮助含 `h` 隐藏文件、密码不渲染。
 - `main`：OpenSSH 参数、`sshpass -e` 与 `SSHPASS`、退出码归一化。
 
-当前结果（2026-12-15）：`make check` 通过；库测试 129 个、二进制测试 3 个通过；2 个协议冒烟测试默认 ignored。
+当前结果：`make check` 通过；库测试 135 个、二进制测试 3 个通过；2 个协议冒烟测试默认 ignored。
 
 ### 4.2 真实协议冒烟
 
@@ -160,6 +165,8 @@ tmux new-session -d -s sshm-test -x 100 -y 30 -c /tmp/sshm-smoke/local \
 7. **80×24**：在 80×24 下检查连接管理、双栏、帮助、表单、并行传输面板与详情设置行全部可读可操作；`q` 退出确认后 tmux 会话正常结束。
 8. **终端恢复**：正常 `q`、SSH 交接、缺少 `sshpass` 错误路径后终端状态正常；panic hook 关闭 bracketed paste（代码路径，未单独注入 panic）。
 9. **隐藏文件、导航栈与循环**：本地与远程根目录各放可见/隐藏文件与目录；默认不应出现隐藏项；按 `h` 同时显示两栏隐藏项，再按隐藏；选中非首项目录进入后再按 `BSpace`，返回上级应高亮刚离开的子目录（连续多层也应逐级恢复）；首项按 `↑` 到末项、末项按 `↓` 到首项（本地/远程、连接列表与传输面板都要验证）；80×24 帮助含 `h 隐藏文件` 行且底部确认提示可见。
+10. **远程文件操作**：在远程根目录按 `n` 建目录 `dir1`/`dir2`；用 `e` 重命名条目并为同名目标验证"目标已存在"失败；标记多个条目后按 `c`，进入 `dir2` 按 `v` 复制；再按 `x` 剪切，进入 `dir1` 按 `v` 确认移动（目标已存在应失败）；按 `D` 确认递归删除目录；每项完成后远程列表刷新、标记清空，剪切后剪贴板清空；错误框不含密码；80×24 底部提示含 `n建 D删 e改 c/x/v 剪贴`。SFTP 与 FTP 都要验证。
+11. **密码不落盘**：用 `SSHM_PASSWORD_STORE=memory` 与一份含旧 `pwd` 的配置启动；连接/保存后检查配置文件不再含 `pwd` 或明文密码，密码可通过凭据接口读取；重命名连接后仍能读到密码。
 
 ### 5.2 2026-12-15 验证记录
 
@@ -180,7 +187,7 @@ tmux new-session -d -s sshm-test -x 100 -y 30 -c /tmp/sshm-smoke/local \
 | 表单 | `a` 空表单回车显示"名称不能为空"；填写并保存写入配置（0600）；`e` 改名保存；`d` 确认删除后列表为空；80×24 表单字段与提示完整 |
 | 80×24 帮助 | 双栏帮助底部"每次上传/下载前会确认；同名文件覆盖、已有目录合并。"与关闭提示可见 |
 
-未做/不在 v0.1 范围：Windows 实测、长时间稳定性/压力测试、高延迟真实公网环境、FTPS、SFTP 公钥认证、远程文件删除/重命名、跨会话断点清单/自动重试、原子回滚、带宽/优先级调度。FTP 的新增协议路径由 `protocol_smoke` 覆盖，未重复做 FTP TUI 续传冒烟。
+未做/不在 v0.1 范围：Windows 实测、长时间稳定性/压力测试、高延迟真实公网环境、FTPS、SFTP 公钥认证、远程权限修改/在线编辑、跨会话断点清单/自动重试、原子回滚、带宽/优先级调度。FTP 的新增协议路径由 `protocol_smoke` 覆盖，未重复做 FTP TUI 续传冒烟。
 
 ### 5.3 2026-12-15 浏览体验回归
 
@@ -193,11 +200,24 @@ tmux new-session -d -s sshm-test -x 100 -y 30 -c /tmp/sshm-smoke/local \
 | SFTP TUI | 初始两栏均不显示 `.hidden-*`；`h` 后本地显示 `.hidden-local`，远程显示 `.hidden-dir/`、`.hidden-remote`，再按 `h` 隐藏；本地 `adir` 上按 `↑` 选中 `zfile.txt`；远程 `adir` 上按 `↑` 选中 `rfile.txt`，`↓` 循环回 `adir` 后可进入 `bdir`；远程进入 `/bdir` 后按 `BSpace` 返回 `/` 且高亮 `bdir/`；本地进入 `bdir/` 返回后高亮 `bdir/`；80×24 底部提示与帮助均含 `h` |
 | FTP TUI | 初始远程不显示 `.hidden-ftp-dir/`、`.hidden-ftp`；`↑` 从 `adir` 循环到 `rfile-ftp.txt`，再 `↓` 回到 `adir` 后可进入 `bdir`；返回 `/` 后高亮 `bdir/`；`h` 后显示隐藏远程目录/文件与本地 `.hidden-local`，再次 `h` 隐藏；80×24 布局正常 |
 
+### 5.4 2026-12-17 远程操作与安全密码验证记录
+
+环境：Linux，Rust/Cargo 1.96.0；tmux 80×24；临时 `HOME` 与显式 `--config`；本地 SFTP（`asyncssh 2.24.2`）与 FTP（`pyftpdlib 2.2.0`）服务。
+
+| 项目 | 结果 |
+| --- | --- |
+| `make check` | 通过（fmt-check、clippy `-D warnings`、135 lib tests、3 bin tests、cargo check）；2 个协议冒烟测试默认 ignored |
+| SFTP 远程操作（80×24） | 在远程根目录用 `n` 建 `newdir`；`e` 将 `file.txt` 重命名为 `renamed.txt`；`c` 复制文件，进入 `dir2` 按 `v` 粘贴；`x` 剪切后返回根目录、进入 `dir1` 按 `v` 确认移动；`D` 确认删除文件；操作完成提示出现，远程列表刷新、标记清空，剪切后剪贴板清空；帮助与底部提示含 `n建 D删 e改 c/x/v 剪贴` |
+| FTP 远程操作（80×24） | 同样验证 `n` 建目录、`e` 重命名、`c` 复制文件到 `dir2`、`x`+`v` 移动到 `dir1`、`D` 递归删除；操作完成后列表刷新、标记清空，剪切后剪贴板清空，错误框不含密码 |
+| 密码不落盘 | 以 `SSHM_PASSWORD_STORE=memory` 加载含旧 `pwd` 的临时配置；编辑并保存后检查 TOML 不含 `pwd` 字段或明文密码；单元测试验证凭据键与显示名解耦、错误/通知不显示密码 |
+
+远程操作不做事务回滚：多条目部分失败时先完成的更改保留；失败后仅重连重试一次。未做：目标已存在不覆盖与符号链接复制拒绝的真实服务器冒烟（代码与单测覆盖）、Windows 实测、系统凭据存储在无桌面/无 Secret Service 环境下的端到端验证（`memory` 模式已验证）、远程权限修改/在线编辑。
+
 ## 6. 扩展指南
 
 ### 6.1 增加协议或目录操作
 
-1. 在 `remote/` 新增实现相同的 `connect/list_dir/ensure_dir/upload_file/download_file/file_size/upload_file_from/download_file_from/sha256_file` 方法（或按设计扩展统一接口）。
+1. 在 `remote/` 新增实现相同的 `connect/list_dir/ensure_dir/upload_file/download_file/file_size/upload_file_from/download_file_from/sha256_file/path_exists/create_dir/delete_path/rename_path/copy_path` 方法（或按设计扩展统一接口）。
 2. 在 `remote/mod.rs` 的 `RemoteClient` 增加分发分支和所需类型；保持错误不含密码、每块前检查取消、`on_bytes` 在块成功后调用。
 3. 为解析、路径处理、取消与错误映射添加 `#[cfg(test)]` 单元测试；协议冒烟加入 `tests/protocol_smoke.rs` 或在开发指南登记验证。
 4. 更新 `docs/requirements.md`、`docs/system-design.md`、`docs/user-guide.md` 与 `CHANGELOG.md`。
@@ -208,6 +228,7 @@ tmux new-session -d -s sshm-test -x 100 -y 30 -c /tmp/sshm-smoke/local \
 2. 在 `ui.rs` 中渲染，并更新 `help_lines` 中对应界面的按键说明。
 3. 在 `app.rs`/`ui.rs` 增加按键与 TestBackend 渲染测试；验证 80×24 下不裁剪关键内容。
 4. 更新用户指南按键表。
+5. 若为远程操作，同步 `RemoteOperation` 变体、`SessionCommand::Op`/`SessionEvent::OpDone`、`BrowserState.operation` 跟踪、worker 重连重试与"目标已存在不覆盖/不回滚"语义。
 
 ### 6.3 传输语义调整
 
@@ -218,6 +239,7 @@ tmux new-session -d -s sshm-test -x 100 -y 30 -c /tmp/sshm-smoke/local \
 - [ ] `make check` 通过。
 - [ ] `make smoke` 在本地 SFTP/FTP 服务下通过（如有代码触及 remote/transfer）。
 - [ ] 完成第 5 节 TUI 冒烟清单，重点覆盖终端恢复与确认流程。
+- [ ] 覆盖远程操作（`n`/`D`/`e`/`c`/`x`/`v`）与密码不落盘检查（5.1 第 10、11 项）。
 - [ ] 文档与实现一致：README、需求、系统设计、使用指南、开发指南中的模块/按键/限制。
 - [ ] 更新 `CHANGELOG.md` 与 `Cargo.toml` 版本。
 - [ ] 检查 `git diff`：不包含真实凭据、临时测试目录、构建产物。
@@ -230,3 +252,5 @@ tmux new-session -d -s sshm-test -x 100 -y 30 -c /tmp/sshm-smoke/local \
 - 测试并行时不要依赖真实 `$HOME`；配置测试使用 `tempdir`，协议冒烟使用测试目录；TUI 冒烟使用临时 `HOME`。
 - 校验失败时表单保留输入；保存失败时内存配置不提交。修改这些路径时请保留这一不变量并补充测试。
 - 帮助内容要能在 80×24 下完整显示；新增按键时精简其他行，不要只追加导致裁剪。
+- 修改密码流程时：密码只经 `password_store` 读写，配置序列化必须跳过 `pwd`；新增错误/通知时确保不包含密码。
+- 远程操作统一走浏览 worker 的 `Op`/`OpDone` 通道；不要在主线程直接调用 `RemoteClient` 的删除/复制方法，且必须保持"目标已存在不覆盖、不回滚、删除不跟随符号链接"的语义。

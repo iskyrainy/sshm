@@ -17,8 +17,8 @@ use ratatui::{
 
 use crate::{
     app::{
-        App, ConfirmDialog, ConnectionForm, Dialog, FORM_FIELD_LABELS, HelpContext, MessageDialog,
-        Notice, NoticeKind, Screen, TransferPanelState,
+        App, ConfirmDialog, ConnectionForm, Dialog, FORM_FIELD_LABELS, HelpContext, InputDialog,
+        MessageDialog, Notice, NoticeKind, Screen, TransferPanelState,
     },
     browser::{ActivePane, Pane},
     config::ConnType,
@@ -336,7 +336,7 @@ fn render_browser(app: &mut App, frame: &mut Frame) {
 fn render_browser_hints(frame: &mut Frame, area: Rect) {
     let lines = vec![
         Line::from("Tab 切换面板  Enter/→ 进入  Backspace/← 上级  Space 标记  r 刷新"),
-        Line::from("u 上传  d 下载  h 隐藏  t 传输面板  ? 帮助  Esc 返回  q 退出"),
+        Line::from("u 上传  d 下载  h 隐藏  n建 D删 e改 c/x/v 剪贴  t 面板  ? 帮助"),
     ];
     frame.render_widget(Paragraph::new(Text::from(lines)).style(dim_style()), area);
 }
@@ -722,7 +722,63 @@ fn render_dialog(dialog: &Dialog, frame: &mut Frame) {
         Dialog::Message(message) => render_message(message, frame),
         Dialog::Help(context) => render_help(*context, frame),
         Dialog::Form(form) => render_form(form, frame),
+        Dialog::Input(input) => render_input(input, frame),
     }
+}
+
+fn render_input(input: &InputDialog, frame: &mut Frame) {
+    let area = centered_rect(70, 30, frame.area());
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(accent_style())
+        .title(format!(" {} ", single_line(&input.title)))
+        .title_alignment(Alignment::Center);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let chunks = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .split(inner);
+
+    let available = chunks[0].width.saturating_sub(8) as usize;
+    let visible = input.value.visible(available, false);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("▸ ", accent_style()),
+            Span::styled(format!("{}  ", input.label), accent_style()),
+            Span::styled(
+                visible.text,
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::UNDERLINED),
+            ),
+        ])),
+        chunks[0],
+    );
+    let cursor_x = chunks[0]
+        .x
+        .saturating_add(6)
+        .saturating_add(visible.cursor_col);
+    if cursor_x < chunks[0].x.saturating_add(chunks[0].width) {
+        frame.set_cursor_position((cursor_x, chunks[0].y));
+    }
+
+    if let Some(error) = &input.error {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(error.clone(), error_style()))),
+            chunks[1],
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from("Enter 确认  Esc 取消").style(dim_style())),
+        chunks[3],
+    );
 }
 
 fn render_confirm(confirm: &ConfirmDialog, frame: &mut Frame) {
@@ -840,6 +896,7 @@ fn help_lines(context: HelpContext) -> &'static [&'static str] {
             "PgUp/PgDn/Home/End 快速移动",
             "Enter/→ 进入目录；Backspace/← 返回上级",
             "Space 标记/取消；r 刷新；h 隐藏文件",
+            "远程：n 建目录  D 删除  e 重命名  c/x/v 复制/剪切/粘贴",
             "u 上传本地选中项；d 下载远程选中项",
             "t 传输面板；? 帮助",
             "Esc 返回连接管理（活动任务需确认）",
@@ -1211,5 +1268,26 @@ mod tests {
         let backend = TestBackend::new(40, 12);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|frame| render(&mut app, frame)).unwrap();
+    }
+
+    #[test]
+    fn renders_remote_operation_input_dialog() {
+        use crate::app::{InputAction, InputDialog};
+        use crate::input::InputField;
+
+        let (mut app, _dir) = test_app(Config::default());
+        app.dialog = Some(Dialog::Input(InputDialog {
+            title: "新建远程目录".to_owned(),
+            label: "目录名称".to_owned(),
+            value: InputField::new("assets"),
+            error: Some("名称无效".to_owned()),
+            action: InputAction::RemoteMkdir,
+        }));
+        let screen = compact(&draw(&mut app));
+        assert!(screen.contains("新建远程目录"));
+        assert!(screen.contains("目录名称"));
+        assert!(screen.contains("assets"));
+        assert!(screen.contains("名称无效"));
+        assert!(screen.contains("Enter确认"));
     }
 }

@@ -36,7 +36,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use crate::config::Connection;
 use crate::remote::{
     CANCELLED_MESSAGE, CHUNK_SIZE, CONNECT_TIMEOUT, REQUEST_TIMEOUT, RemoteEntry, RemoteKind,
-    RemoteListing,
+    RemoteListing, join_remote,
 };
 
 /// Connected SFTP client: an SSH connection plus an SFTP subsystem session.
@@ -547,6 +547,104 @@ impl SftpClient {
         }
 
         Ok(hex::encode(hasher.finalize()))
+    }
+
+    /// Whether a remote path (file, directory or link) exists.
+    pub async fn path_exists(&mut self, remote: &str) -> Result<bool> {
+        match self.session.symlink_metadata(remote).await {
+            Ok(_) => Ok(true),
+            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                Ok(false)
+            }
+            Err(error) => Err(error)
+                .wrap_err_with(|| format!("SFTP 查询路径失败：{} 路径 {remote}", self.endpoint)),
+        }
+    }
+
+    /// Create an empty directory. The parent must already exist.
+    pub async fn create_dir(&mut self, remote: &str) -> Result<()> {
+        self.session
+            .create_dir(remote)
+            .await
+            .wrap_err_with(|| format!("SFTP 创建目录失败：{} 路径 {remote}", self.endpoint))
+    }
+
+    /// Delete a file, symlink, or a directory tree (bottom-up).
+    ///
+    /// Symbolic links are removed as links, never followed. This operation has
+    /// no rollback: a partial failure leaves already-deleted entries gone.
+    pub async fn delete_path(&mut self, remote: &str) -> Result<()> {
+        let endpoint = self.endpoint.clone();
+        let metadata = self
+            .session
+            .symlink_metadata(remote)
+            .await
+            .wrap_err_with(|| format!("SFTP 读取路径信息失败：{endpoint} 路径 {remote}"))?;
+        if metadata.file_type() == FileType::Dir {
+            let listing = self.list_dir(remote).await?;
+            for entry in listing.entries {
+                let child = join_remote(&listing.path, &entry.name);
+                Box::pin(self.delete_path(&child)).await?;
+            }
+            self.session
+                .remove_dir(remote)
+                .await
+                .wrap_err_with(|| format!("SFTP 删除目录失败：{endpoint} 路径 {remote}"))
+        } else {
+            self.session
+                .remove_file(remote)
+                .await
+                .wrap_err_with(|| format!("SFTP 删除文件失败：{endpoint} 路径 {remote}"))
+        }
+    }
+
+    /// Rename or move a file/directory within the same remote server.
+    pub async fn rename_path(&mut self, from: &str, to: &str) -> Result<()> {
+        self.session
+            .rename(from, to)
+            .await
+            .wrap_err_with(|| format!("SFTP 重命名失败：{} 从 {from} 到 {to}", self.endpoint))
+    }
+
+    /// Copy a file or a directory tree within the same remote server.
+    ///
+    /// Data passes through a local temporary file. Symbolic links and special
+    /// files are rejected rather than followed, and an existing destination is
+    /// an error. There is no rollback on partial failure.
+    pub async fn copy_path(&mut self, from: &str, to: &str) -> Result<()> {
+        let endpoint = self.endpoint.clone();
+        if self.path_exists(to).await? {
+            bail!("SFTP 目标已存在：{endpoint} 路径 {to}");
+        }
+        let metadata = self
+            .session
+            .symlink_metadata(from)
+            .await
+            .wrap_err_with(|| format!("SFTP 读取路径信息失败：{endpoint} 路径 {from}"))?;
+        match metadata.file_type() {
+            FileType::Dir => {
+                let listing = self.list_dir(from).await?;
+                self.ensure_dir(to).await?;
+                for entry in listing.entries {
+                    let child_from = join_remote(&listing.path, &entry.name);
+                    let child_to = join_remote(to, &entry.name);
+                    Box::pin(self.copy_path(&child_from, &child_to)).await?;
+                }
+                Ok(())
+            }
+            FileType::File => {
+                let temporary = tempfile::NamedTempFile::new()
+                    .wrap_err_with(|| "创建本地临时文件失败（远程复制）".to_owned())?;
+                let cancel = AtomicBool::new(false);
+                let mut progress = |_bytes: u64| {};
+                self.download_file(from, temporary.path(), &cancel, &mut progress)
+                    .await?;
+                self.upload_file(temporary.path(), to, &cancel, &mut progress)
+                    .await?;
+                Ok(())
+            }
+            other => bail!("SFTP 不支持复制该类型：{endpoint} 路径 {from}（{other:?}）"),
+        }
     }
 }
 

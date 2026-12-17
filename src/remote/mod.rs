@@ -323,6 +323,46 @@ impl RemoteClient {
             RemoteClient::Ftp(client) => client.sha256_file(remote, cancel).await,
         }
     }
+
+    /// Whether a remote path already exists.
+    pub async fn path_exists(&mut self, remote: &str) -> Result<bool> {
+        match self {
+            RemoteClient::Sftp(client) => client.path_exists(remote).await,
+            RemoteClient::Ftp(client) => client.path_exists(remote).await,
+        }
+    }
+
+    /// Create an empty directory (its parent must exist).
+    pub async fn create_dir(&mut self, remote: &str) -> Result<()> {
+        match self {
+            RemoteClient::Sftp(client) => client.create_dir(remote).await,
+            RemoteClient::Ftp(client) => client.create_dir(remote).await,
+        }
+    }
+
+    /// Delete a file, symlink, or directory tree.
+    pub async fn delete_path(&mut self, remote: &str) -> Result<()> {
+        match self {
+            RemoteClient::Sftp(client) => client.delete_path(remote).await,
+            RemoteClient::Ftp(client) => client.delete_path(remote).await,
+        }
+    }
+
+    /// Rename/move a path; both paths are absolute or relative to the session.
+    pub async fn rename_path(&mut self, from: &str, to: &str) -> Result<()> {
+        match self {
+            RemoteClient::Sftp(client) => client.rename_path(from, to).await,
+            RemoteClient::Ftp(client) => client.rename_path(from, to).await,
+        }
+    }
+
+    /// Copy a file or directory tree within the remote server.
+    pub async fn copy_path(&mut self, from: &str, to: &str) -> Result<()> {
+        match self {
+            RemoteClient::Sftp(client) => client.copy_path(from, to).await,
+            RemoteClient::Ftp(client) => client.copy_path(from, to).await,
+        }
+    }
 }
 
 #[cfg(test)]

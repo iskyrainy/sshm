@@ -1,10 +1,13 @@
+# 连接密码不写入本文件：新增/编辑时由操作系统凭据存储（keyring）管理。
+# 测试/临时会话可设置 SSHM_PASSWORD_STORE=memory 使用进程内存储（不持久化）。
+# 旧配置中的 pwd 会在启动时读取一次并迁移，下一次保存后从文件移除。
+
 [[ssh]]
 conn_type = "Ssh"
 name = "local-ssh"
 host = "aliyun"
 port = 22
 user = "ssh"
-pwd = ""
 
 [[ftp]]
 conn_type = "Ftp"
@@ -12,7 +15,6 @@ name = "local-ftp"
 host = "127.0.0.1"
 port = 21
 user = "ftp"
-pwd = ""
 
 [[sftp]]
 conn_type = "Sftp"
@@ -20,7 +22,6 @@ name = "local-sftp"
 host = "127.0.0.1"
 port = 22
 user = "sftp"
-pwd = ""
 
 [transfer]
 parallel = 4
